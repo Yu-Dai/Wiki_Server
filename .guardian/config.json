@@ -1,0 +1,51 @@
+{
+  "mode": "dev",
+  "vcs": "git",
+  "version": 1,
+  "upstreamStrategy": "ask",
+  "finish": {
+    "mode": "merge",
+    "requireApproval": true
+  },
+  "ides": [
+    "claude"
+  ],
+  "protectedPaths": [
+    ".guardian/config.json",
+    ".guardian/messages.md",
+    ".guardian/checks/",
+    ".claude/skills/"
+  ],
+  "build": {
+    "command": "",
+    "timeoutSec": 600
+  },
+  "smoke": [],
+  "review": {
+    "enabled": false,
+    "endpoint": "",
+    "model": "",
+    "apiKeyEnv": "GUARDIAN_LLM_API_KEY",
+    "timeoutSec": 120,
+    "maxDiffChars": 60000,
+    "blockCategories": [
+      "patch",
+      "duplicate"
+    ]
+  },
+  "snapshot": {
+    "intervalSec": 300,
+    "keepDays": 30
+  },
+  "worktree": {
+    "idleDays": 7
+  },
+  "lab": {
+    "dir": "lab/"
+  },
+  "projectDoc": "PROJECT.md",
+  "secretFiles": {
+    "allow": []
+  },
+  "maxConsecutiveFailures": 3
+}
