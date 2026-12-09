@@ -24,7 +24,9 @@ type LlmWiki = {
   readSearchIndex: (root: string) => { pages?: unknown[] } | null;
   readProvenance: (root: string) => { sources: Record<string, unknown> };
   readTextFile: (abs: string) => { text: string };
+  initKb: (dir: string, fields: Record<string, string>) => { code: number; text: string };
 };
+export type NewKb = { name: string; title: string; description: string; owner: string; department: string; category: string; confidentiality: string };
 
 export type AccessScope = 'all' | 'departments' | 'users';
 export type KbAccess = { scope: AccessScope; departments: string[]; users: string[] };
@@ -132,6 +134,29 @@ export class Catalog {
     if (access.scope === 'all') return true;
     if (access.scope === 'departments') return access.departments.includes(user.department);
     return access.users.includes(user.account);
+  }
+
+  /** 所有知識庫，不看權限。只給後端自己的流程（pipeline）用。 */
+  all(): KbSummary[] {
+    return this.scan();
+  }
+
+  /** 知識庫在磁碟上的位置。 */
+  rootOf(name: string): string {
+    this.scan();
+    const root = this.roots.get(name);
+    if (!root) throw new CatalogError('missing', `沒有「${name}」這個知識庫。`);
+    return root;
+  }
+
+  /** 用 llm-wiki 的 kb init 建立一個新的知識庫；欄位不合格時把 kb init 的說明原樣丟出。 */
+  create(fields: NewKb): KbSummary {
+    if (this.scan().some((k) => k.name === fields.name)) throw new CatalogError('field', `已經有代號是「${fields.name}」的知識庫。`);
+    const { department, ...required } = fields;
+    const result = this.wiki.initKb(join(this.kbsDir, fields.name), department ? { ...required, department } : required);
+    // kb init 的訊息是寫給操作指令的人看的，第二行起是「下一步要下什麼指令」，這裡只留第一行的原因
+    if (result.code !== 0) throw new CatalogError('field', result.text.split('\n')[0]!.replace(/^\[錯誤\]\s*/, ''));
+    return this.scan().find((k) => k.name === fields.name)!;
   }
 
   /** 這個使用者看得到的知識庫。 */

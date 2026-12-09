@@ -6,7 +6,10 @@ import { createApp } from './app.ts';
 import { Catalog } from './catalog.ts';
 import { loadConfig } from './config.ts';
 import { Library } from './library.ts';
+import { Converter } from './convert.ts';
+import { Llm } from './llm.ts';
 import { Models } from './models.ts';
+import { Pipeline } from './pipeline.ts';
 import { Sources } from './sources.ts';
 import { JsonStore } from './store.ts';
 
@@ -14,9 +17,19 @@ const config = loadConfig();
 const store = new JsonStore(config.dataDir);
 const accounts = new Accounts(store);
 const catalog = await Catalog.open(store, config.llmWikiDir);
+// 知識庫的 git 紀錄以後端的名義寫入，不依賴這台電腦上有沒有設定 git 身分
+process.env.GIT_AUTHOR_NAME ??= 'Wiki Server';
+process.env.GIT_AUTHOR_EMAIL ??= 'wiki-server@localhost';
+process.env.GIT_COMMITTER_NAME ??= process.env.GIT_AUTHOR_NAME;
+process.env.GIT_COMMITTER_EMAIL ??= process.env.GIT_AUTHOR_EMAIL;
+
 const sources = new Sources(store);
-const app = createApp({ accounts, catalog, library: new Library(store), models: new Models(store), sources, webDir: config.webDir });
+const models = new Models(store);
+const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm: new Llm(models), departments: () => accounts.departments() });
+sources.onScanDone = () => pipeline.kick();
+const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: config.webDir });
 await sources.start();
+pipeline.kick();
 
 const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, () => {
   const { port } = server.address() as AddressInfo;

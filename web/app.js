@@ -6,7 +6,7 @@
   const state = {
     me: null, status: null, authMode: 'login', authError: '', authNote: '',
     view: 'market', dept: 'all', q: '', adminTab: 'pipeline', sheet: null,
-    kbs: [], mine: [], users: [], adminKbs: [], problems: [], sources: [], runs: [], models: [], modelTests: {},
+    kbs: [], mine: [], users: [], adminKbs: [], problems: [], sources: [], runs: [], models: [], modelTests: {}, pipeline: null,
   };
 
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -56,15 +56,15 @@
     await loadScans();
   }
   async function loadScans() {
-    const [sources, runs] = await Promise.all([api('GET', '/api/admin/sources'), api('GET', '/api/admin/runs')]);
-    state.sources = sources.sources; state.runs = runs.runs;
+    const [sources, runs, pipeline] = await Promise.all([api('GET', '/api/admin/sources'), api('GET', '/api/admin/runs'), api('GET', '/api/admin/pipeline')]);
+    state.sources = sources.sources; state.runs = runs.runs; state.pipeline = pipeline.pipeline;
     watchScans();
   }
   /** 有掃描在進行、而且管理員正看著相關分頁時，每隔一小段時間更新一次數字。 */
   let scanTimer;
   function watchScans() {
     clearTimeout(scanTimer);
-    if (!state.runs.some((r) => r.state === 'running')) return;
+    if (!state.runs.some((r) => r.state === 'running') && !state.pipeline.working.length) return;
     scanTimer = setTimeout(async () => {
       if (!state.me || state.me.role !== 'admin') return;
       await run(loadScans);
@@ -223,10 +223,30 @@
     const parts = [`找到 ${c.found} 份`, c.added && `新增 ${c.added}`, c.changed && `有變動 ${c.changed}`, c.removed && `來源已刪除 ${c.removed}`, c.failed && `沒取回 ${c.failed}`].filter(Boolean);
     return parts.join('，');
   }
+  const STAGE_NAME = { convert: '轉檔', classify: '分類', approval: '等待批准', ingest: '等待寫入', done: '完成', failed: '沒有成功', skipped: '沒有收' };
+  function proposalCard(p) {
+    return `<div class="card prop"><span class="app-icon" aria-hidden="true"><svg><use href="#g-pulse"/></svg></span><div>
+      <span class="tag warn">建議建立新的知識庫</span><h3 style="margin-top:8px">${esc(p.title)}</h3>
+      <p class="muted" style="margin-top:4px">${esc(p.reason)}</p>
+      <dl><dt>代號</dt><dd class="mono">${esc(p.name)}</dd><dt>描述</dt><dd>${esc(p.description)}</dd>
+      <dt>部門與分類</dt><dd>${esc(deptLabel(p.department))}　${esc(p.category)}</dd><dt>機密等級</dt><dd>${esc(levelLabel(p.confidentiality))}</dd>
+      <dt>等待中的文件</dt><dd>${p.waiting} 份，例如 <span class="mono">${p.samples.map(esc).join('、')}</span></dd></dl>
+      <div class="acts"><button class="btn primary small" data-act="proposal" data-arg="${p.id}:approve">看過欄位後批准</button>
+      <button class="btn small" data-act="proposal" data-arg="${p.id}:assign">改放到既有知識庫</button>
+      <button class="btn small danger" data-act="proposal" data-arg="${p.id}:reject">不收這些文件</button></div></div></div>`;
+  }
   function adminPipeline() {
-    const sum = (k) => state.sources.reduce((n, s) => n + s.docs[k], 0);
-    const stages = [['等待整理', sum('waiting'), ''], ['沒有取回', sum('failed'), 'hold'], ['來源已刪除', sum('removed'), '']]
-      .map(([name, n, cls]) => `<div class="stage ${n ? cls : 'zero'}"><b>${n}</b><span>${name}</span></div>`).join('');
+    const pl = state.pipeline;
+    const stages = ['convert', 'classify', 'approval', 'ingest', 'done', 'failed', 'skipped']
+      .map((k) => `<div class="stage ${pl.stages[k] ? (k === 'approval' || k === 'failed' ? 'hold' : '') : 'zero'}"><b>${pl.stages[k]}</b><span>${STAGE_NAME[k]}</span></div>`).join('');
+    const working = pl.working.map((w) => `<small class="mono">${STAGE_NAME[w.stage]}中：${esc(w.key)}</small>`).join('');
+    const blocked = pl.blocked ? `<div class="card fail"><div class="fail-main"><b>流程停下來了</b><p>${esc(pl.blocked)}</p></div><span class="tag warn">停住</span>
+      <button class="btn small" data-act="pipeline-resume">繼續</button></div>` : '';
+    const failed = pl.failed.map((f) => `<div class="card fail"><div class="fail-main"><b class="mono">${esc(f.key)}</b>
+      <p>在「${STAGE_NAME[f.failedAt] ?? ''}」沒有成功：${esc(f.error)}</p></div><span class="tag bad">沒有成功</span>
+      <button class="btn small" data-act="pipeline-retry" data-arg="${esc(f.id)}">重試</button></div>`).join('');
+    const need = pl.proposals.length + pl.failed.length + (pl.blocked ? 1 : 0);
+    const skipped = pl.skipped.map((f) => `<div class="doc"><span class="tag">沒有收</span><div class="mono">${esc(f.key)}<small>${esc(f.error)}</small></div><small>${esc(f.sourceName)}</small></div>`).join('');
     const running = state.runs.filter((r) => r.state === 'running').map((r) => {
       const done = r.counts.fetched + r.counts.failed;
       const listing = r.phase === 'listing';
@@ -239,8 +259,13 @@
       return `<div class="line"><span class="tag ${cls}">${label}</span><div><b>${esc(r.sourceName)}</b><small>${TRIGGER[r.trigger]}，${esc(when(r.startedAt))}</small></div>
         <div class="where wrap">${esc(r.error ?? runCounts(r))}${errors}</div><span></span></div>`;
     }).join('');
-    return `<section class="panel glass"><h2>文件現在在哪一步</h2><div class="stages three">${stages}</div>
-      <p class="hint">「等待整理」是已經取回原始檔的文件。轉檔、分類與寫進知識庫還在製作，接上之後會從這裡繼續往下走。</p></section>
+    return `<section class="panel glass"><h2>文件現在在哪一步</h2><div class="stages seven">${stages}</div>
+      ${working ? `<div class="working">${working}</div>` : ''}
+      <p class="hint">把文件寫進知識庫的步驟還在製作，分好類的文件目前會停在「等待寫入」。</p></section>
+      <section class="panel glass"><h2 style="justify-content:space-between"><span>需要你處理 ${need ? `<span class="count">${need}</span>` : ''}</span>
+      ${pl.failed.length > 1 ? '<button class="btn small" data-act="pipeline-retry" data-arg="">全部重試</button>' : ''}</h2>
+      ${need ? `<div class="need">${blocked}${pl.proposals.map(proposalCard).join('')}${failed}</div>` : '<p class="hint">目前沒有需要你處理的項目。</p>'}</section>
+      ${skipped ? `<section class="panel glass"><h2>沒有收的文件</h2><div class="docs">${skipped}</div></section>` : ''}
       <section class="panel glass"><h2>正在掃描</h2>${running || '<p class="hint">目前沒有掃描在進行。</p>'}</section>
       <section class="panel glass"><h2>最近的掃描</h2><div class="list">${past || '<p class="hint">還沒有掃描紀錄。到「資料來源」新增一個來源並掃描。</p>'}</div></section>`;
   }
@@ -332,9 +357,12 @@
       <label>資料夾位置<input class="mono" name="path" value="${val(s, 'path')}" placeholder="\\\\fileserver\\share\\docs" spellcheck="false"></label>
       <label>只收哪些副檔名（留空代表全部都收）<input class="mono" name="extensions" value="${val(s, 'extensions')}" placeholder="pdf, docx, pptx, xlsx, md" spellcheck="false"></label>
       <label>每隔幾分鐘自動掃描（填 0 代表只手動掃描）<input name="intervalMinutes" inputmode="numeric" value="${val(s, 'intervalMinutes')}"></label>
+      <div><div class="muted" style="font-size:13px;margin-bottom:6px">Office 與 PDF 怎麼轉成文字</div><div class="choice" id="mode-choice">
+        <button type="button" data-act="pick-dept" data-arg="fast" aria-pressed="${s.fields.convertMode !== 'precise'}">快速：只抽文字與表格</button>
+        <button type="button" data-act="pick-dept" data-arg="precise" aria-pressed="${s.fields.convertMode === 'precise'}">精準：另外請模型看圖，比較慢</button></div></div>
       <label class="ck"><input type="checkbox" name="enabled" ${s.fields.enabled ? 'checked' : ''}><i>${ic('tick')}</i>啟用自動掃描</label>
       ${sheetError(s)}</div>
-      <p class="hint">位置是後端那台電腦看到的路徑，而且執行後端的帳號要有權限讀取。儲存時會先確認讀得到。</p>
+      <p class="hint">位置是後端那台電腦看到的路徑，而且執行後端的帳號要有權限讀取。儲存時會先確認讀得到。精準轉檔要先在 to-markdown 的設定檔填好看圖模型。</p>
       ${sheetButtons(s, '新增來源')}</form>`;
   }
   function sheetModel(s) {
@@ -350,6 +378,37 @@
       <p class="hint">標頭是 Authorization 時會自動在金鑰前面加上 Bearer。金鑰存在後端，不會再顯示出來。</p>
       ${sheetButtons(s, '新增端點')}</form>`;
   }
+  function sheetProposal(s) {
+    const p = state.pipeline.proposals.find((x) => x.id === s.id);
+    if (s.mode === 'assign') {
+      const kbs = state.adminKbs.map((k) => `<button type="button" data-act="proposal-kb" data-arg="${esc(k.name)}" aria-pressed="${s.kb === k.name}">${esc(k.title)}</button>`).join('');
+      return `<form class="sheet glass" id="proposal-form" role="dialog" aria-modal="true" aria-label="改放到既有知識庫">${closeX}
+        <h2 style="font-size:23px;font-weight:600">改放到既有知識庫</h2>
+        <p class="kb-desc" style="margin-top:8px">不建立「${esc(p.title)}」，把等待中的 ${p.waiting} 份文件放進你選的知識庫。</p>
+        <div class="form"><div class="choice">${kbs || '<p class="hint">還沒有任何知識庫可以選。</p>'}</div>${sheetError(s)}</div>
+        <div class="sheet-actions"><button class="btn primary" type="submit">放進這個知識庫</button><button class="btn" type="button" data-act="close">取消</button></div></form>`;
+    }
+    if (s.mode === 'reject') {
+      return `<form class="sheet glass" id="proposal-form" role="dialog" aria-modal="true" aria-label="不收這些文件">${closeX}
+        <h2 style="font-size:23px;font-weight:600">不收這些文件</h2>
+        <p class="kb-desc" style="margin-top:8px">不建立「${esc(p.title)}」，等待中的 ${p.waiting} 份文件也不會放進任何知識庫。原始檔會留著，文件內容更新時會重新分類。</p>
+        <div class="form">${sheetError(s)}</div>
+        <div class="sheet-actions"><button class="btn primary" type="submit">確定不收</button><button class="btn" type="button" data-act="close">取消</button></div></form>`;
+    }
+    const levels = ['public', 'internal', 'confidential'].map((l) => `<button type="button" data-act="proposal-level" data-arg="${l}" aria-pressed="${s.fields.confidentiality === l}">${levelLabel(l)}</button>`).join('');
+    return `<form class="sheet glass" id="proposal-form" role="dialog" aria-modal="true" aria-label="批准新的知識庫">${closeX}
+      <h2 style="font-size:23px;font-weight:600">批准新的知識庫</h2>
+      <p class="kb-desc" style="margin-top:8px">這些欄位是模型提的，可以先改再批准。批准後會建立知識庫，等待中的 ${p.waiting} 份文件接著往下走。</p>
+      <div class="form"><label>名稱<input name="title" value="${val(s, 'title')}"></label>
+      <label>代號（小寫英數與連字號，建立後不能改）<input class="mono" name="name" value="${val(s, 'name')}" spellcheck="false"></label>
+      <label>描述<input name="description" value="${val(s, 'description')}"></label>
+      <label>部門（可以留空）<input name="department" value="${val(s, 'department')}"></label>
+      <label>分類（小寫英數與連字號）<input class="mono" name="category" value="${val(s, 'category')}" spellcheck="false"></label>
+      <div><div class="muted" style="font-size:13px;margin-bottom:6px">機密等級</div><div class="choice">${levels}</div></div>
+      ${sheetError(s)}</div>
+      <div class="sheet-actions"><button class="btn primary" type="submit">批准並建立</button><button class="btn" type="button" data-act="close">取消</button></div></form>`;
+  }
+  const readProposalForm = () => { const form = document.getElementById('proposal-form'); if (form && state.sheet.mode === 'approve') Object.assign(state.sheet.fields, Object.fromEntries(new FormData(form))); };
   const DOC_STATUS = { waiting: ['等待整理', ''], failed: ['沒有取回', 'bad'], removed: ['來源已刪除', 'warn'] };
   function sheetDocs(s) {
     const source = state.sources.find((x) => x.id === s.id);
@@ -366,7 +425,7 @@
   function renderLayer() {
     const s = state.sheet;
     if (!s) { layer.innerHTML = ''; return; }
-    const html = { kb: () => sheetKb(s), group: () => sheetGroup(s.group), access: () => sheetAccess(s), source: () => sheetSource(s), model: () => sheetModel(s), docs: () => sheetDocs(s) }[s.type]();
+    const html = { kb: () => sheetKb(s), group: () => sheetGroup(s.group), access: () => sheetAccess(s), source: () => sheetSource(s), model: () => sheetModel(s), docs: () => sheetDocs(s), proposal: () => sheetProposal(s) }[s.type]();
     layer.innerHTML = `<div class="overlay" data-overlay>${html}</div>`;
   }
 
@@ -417,11 +476,20 @@
       await run(loadAdmin);
     },
     access: (name) => { const a = state.adminKbs.find((k) => k.name === name).access; state.sheet = { type: 'access', name, scope: a.scope, departments: [...a.departments], users: [...a.users], error: '' }; },
+    proposal: (arg) => {
+      const [id, mode] = arg.split(':');
+      const p = state.pipeline.proposals.find((x) => x.id === id);
+      state.sheet = { type: 'proposal', id, mode, kb: '', error: '', fields: { name: p.name, title: p.title, description: p.description, department: p.department, category: p.category, confidentiality: p.confidentiality } };
+    },
+    'proposal-level': (level) => { readProposalForm(); state.sheet.fields.confidentiality = level; },
+    'proposal-kb': (kb) => { state.sheet.kb = kb; },
+    'pipeline-resume': async () => { await run(() => api('POST', '/api/admin/pipeline/resume')); await run(loadScans); },
+    'pipeline-retry': async (id) => { await run(() => api('POST', '/api/admin/pipeline/retry', id ? { id } : {})); await run(loadScans); },
     scan: async (id) => { if (await run(() => api('POST', `/api/admin/sources/${id}/scan`))) toast('開始掃描，進度在「處理進度」'); await run(loadScans); },
     source: (id) => {
       const s = state.sources.find((x) => x.id === id);
-      state.sheet = { type: 'source', id, error: '', fields: s ? { name: s.name, path: s.path, extensions: s.extensions.join(', '), intervalMinutes: s.intervalMinutes, enabled: s.enabled }
-        : { name: '', path: '', extensions: '', intervalMinutes: 30, enabled: true } };
+      state.sheet = { type: 'source', id, error: '', fields: s ? { name: s.name, path: s.path, extensions: s.extensions.join(', '), intervalMinutes: s.intervalMinutes, enabled: s.enabled, convertMode: s.convertMode }
+        : { name: '', path: '', extensions: '', intervalMinutes: 30, enabled: true, convertMode: 'fast' } };
     },
     model: (id) => {
       const m = state.models.find((x) => x.id === id);
@@ -457,7 +525,7 @@
   async function submitSetting(form, kind) {
     const s = state.sheet;
     const f = Object.fromEntries(new FormData(form));
-    if (kind === 'sources') f.enabled = form.enabled.checked;
+    if (kind === 'sources') { f.enabled = form.enabled.checked; f.convertMode = form.querySelector('#mode-choice [aria-pressed="true"]').dataset.arg; }
     s.fields = { ...f }; s.confirming = false;
     try {
       await api(s.id ? 'PUT' : 'POST', `/api/admin/${kind}${s.id ? `/${s.id}` : ''}`, f);
@@ -486,6 +554,16 @@
   document.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (ev.target.id === 'auth-form') return submitAuth(ev.target);
+    if (ev.target.id === 'proposal-form') {
+      readProposalForm();
+      const s = state.sheet;
+      try {
+        await api('POST', `/api/admin/pipeline/proposals/${s.id}/${s.mode}`, s.mode === 'approve' ? s.fields : s.mode === 'assign' ? { kb: s.kb } : undefined);
+        state.sheet = null; await loadAdmin(); state.kbs = (await api('GET', '/api/kbs')).kbs;
+        toast(s.mode === 'approve' ? '已建立知識庫' : s.mode === 'assign' ? '已改放到既有知識庫' : '已決定不收');
+      } catch (e) { s.error = e.message; }
+      return render();
+    }
     if (ev.target.id === 'source-form') return submitSetting(ev.target, 'sources');
     if (ev.target.id === 'model-form') return submitSetting(ev.target, 'models');
     if (ev.target.id === 'dept-form') {

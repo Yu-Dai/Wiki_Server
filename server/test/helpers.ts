@@ -7,7 +7,10 @@ import { createApp } from '../src/app.ts';
 import { Catalog } from '../src/catalog.ts';
 import { llmWikiEntry, loadConfig } from '../src/config.ts';
 import { Library } from '../src/library.ts';
+import { Converter } from '../src/convert.ts';
+import { Llm } from '../src/llm.ts';
 import { Models } from '../src/models.ts';
+import { Pipeline } from '../src/pipeline.ts';
 import { Sources } from '../src/sources.ts';
 import { JsonStore } from '../src/store.ts';
 
@@ -20,13 +23,25 @@ export const PASSWORD = 'correct-horse-9';
 
 type InitKb = (dir: string, fields: Record<string, string>) => { code: number; text: string };
 
+/** 假的模型端點：reply 收到提示文字，回傳模型要回答的文字；丟出錯誤代表端點連不上。 */
+export type FakeModel = { reply: (prompt: string) => string; prompts: string[] };
+
 export async function makeServer() {
   const dataDir = mkdtempSync(join(tmpdir(), 'wiki-server-'));
   const store = new JsonStore(dataDir);
   const accounts = new Accounts(store);
   const catalog = await Catalog.open(store, LLM_WIKI_DIR);
   const sources = new Sources(store);
-  const app = createApp({ accounts, catalog, library: new Library(store), models: new Models(store), sources, webDir: WEB_DIR });
+  const model: FakeModel = { reply: () => '{}', prompts: [] };
+  const fakeFetch = (async (_url: string, init: RequestInit) => {
+    const prompt = (JSON.parse(init.body as string) as { messages: { content: string }[] }).messages.at(-1)!.content;
+    model.prompts.push(prompt);
+    return new Response(JSON.stringify({ choices: [{ message: { content: model.reply(prompt) } }] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const models = new Models(store, fakeFetch);
+  const config = loadConfig();
+  const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm: new Llm(models, fakeFetch, async () => undefined), departments: () => accounts.departments() });
+  const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: WEB_DIR });
   const { initKb } = (await import(pathToFileURL(llmWikiEntry(LLM_WIKI_DIR)).href)) as { initKb: InitKb };
 
   /** 用 llm-wiki 的 kb init 在 kbs/ 底下建一個真的知識庫。 */
@@ -57,5 +72,5 @@ export async function makeServer() {
     return login.json.token as string;
   };
 
-  return { dataDir, store, accounts, catalog, sources, app, addKb, call, signUp };
+  return { dataDir, store, accounts, catalog, sources, models, model, pipeline, app, addKb, call, signUp };
 }

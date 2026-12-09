@@ -7,6 +7,7 @@ import type { PublicUser } from './accounts.ts';
 import { Catalog, CatalogError } from './catalog.ts';
 import { Library, LibraryError } from './library.ts';
 import { ModelError, Models } from './models.ts';
+import { Pipeline, PipelineError } from './pipeline.ts';
 import { SourceError, Sources } from './sources.ts';
 import { StoreError } from './store.ts';
 
@@ -27,7 +28,7 @@ const MIME: Record<string, string> = {
 };
 const ACCOUNT_ERROR_STATUS: Record<string, number> = { login: HTTP_UNAUTHORIZED, pending: HTTP_FORBIDDEN, rejected: HTTP_FORBIDDEN, taken: HTTP_CONFLICT, missing: HTTP_NOT_FOUND, state: HTTP_CONFLICT };
 
-export type Services = { accounts: Accounts; catalog: Catalog; library: Library; models: Models; sources: Sources; webDir: string };
+export type Services = { accounts: Accounts; catalog: Catalog; library: Library; models: Models; sources: Sources; pipeline: Pipeline; webDir: string };
 type Env = { Variables: { user: PublicUser; token: string } };
 
 const errorBody = (code: string, message: string) => ({ error: { code, message } });
@@ -54,7 +55,7 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-export function createApp({ accounts, catalog, library, models, sources, webDir }: Services) {
+export function createApp({ accounts, catalog, library, models, sources, pipeline, webDir }: Services) {
   const app = new Hono<Env>();
   const webRoot = resolve(webDir);
 
@@ -63,6 +64,7 @@ export function createApp({ accounts, catalog, library, models, sources, webDir 
     if (error instanceof CatalogError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
     if (error instanceof LibraryError) return c.json(errorBody('library', error.message), HTTP_BAD_REQUEST);
     if (error instanceof ModelError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
+    if (error instanceof PipelineError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
     if (error instanceof SourceError) return c.json(errorBody(error.code, error.message), ({ missing: HTTP_NOT_FOUND, busy: HTTP_CONFLICT, field: HTTP_BAD_REQUEST }[error.code]) as 400);
     if (error instanceof StoreError) return c.json(errorBody('store', error.message), HTTP_ERROR);
     console.error(error);
@@ -139,6 +141,16 @@ export function createApp({ accounts, catalog, library, models, sources, webDir 
     status: c.req.query('status'), offset: Number(c.req.query('offset') ?? 0) || 0, limit: Number(c.req.query('limit') ?? 0) || undefined,
   })));
   app.get('/api/admin/runs', (c) => c.json({ runs: sources.runs() }));
+
+  app.get('/api/admin/pipeline', (c) => c.json({ pipeline: pipeline.status() }));
+  app.post('/api/admin/pipeline/resume', (c) => { pipeline.resume(); return c.json({ ok: true }); });
+  app.post('/api/admin/pipeline/retry', async (c) => {
+    const id = (await jsonBody(c.req.raw)).id;
+    return c.json({ retried: pipeline.retry(typeof id === 'string' ? id : undefined) });
+  });
+  app.post('/api/admin/pipeline/proposals/:id/approve', async (c) => c.json({ kb: pipeline.approve(c.req.param('id'), await jsonBody(c.req.raw), c.get('user').account) }, HTTP_CREATED));
+  app.post('/api/admin/pipeline/proposals/:id/assign', async (c) => { pipeline.assign(c.req.param('id'), (await jsonBody(c.req.raw)).kb); return c.json({ ok: true }); });
+  app.post('/api/admin/pipeline/proposals/:id/reject', (c) => { pipeline.reject(c.req.param('id')); return c.json({ ok: true }); });
 
   app.all('/api/*', (c) => c.json(errorBody('missing', '沒有這個 API。'), HTTP_NOT_FOUND));
 
