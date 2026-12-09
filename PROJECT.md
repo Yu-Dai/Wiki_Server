@@ -10,11 +10,11 @@
 
 ## 專案階段
 
-探索中。只有介面原型（假資料），後端尚未動工。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
+探索中。後端骨架已經可以跑：帳號、知識庫目錄、我的知識庫與群組都接上真的資料；資料來源、pipeline、問答還沒做。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
 
 ## 當下方向
 
-依序進行，目前在第 2 步的開頭：
+依序進行，目前在第 2 步：帳號與知識庫目錄已完成，接下來是 Admin 設定（模型、資料來源）、網路資料夾連接器與 pipeline。
 
 1. 介面原型（已完成，使用者已確認方向）
 2. 後端骨架：帳號、Admin 設定、網路資料夾連接器、pipeline、進度頁
@@ -40,10 +40,18 @@
 
 ## 架構地圖
 
-目前只有原型。後端動工後在這裡補上各模組。
+啟動：`cd server && npm install && npm start`，瀏覽器開 `http://127.0.0.1:8770`。測試：`cd server && npm test`。
+設定用環境變數：`WIKI_DATA_DIR`（資料夾，預設 `data/`）、`WIKI_LLM_WIKI`（llm-wiki 的位置，預設同層的 `my_test/`）、`WIKI_HOST`、`WIKI_PORT`。
 
 | 位置 | 負責什麼 |
 | --- | --- |
+| `server/src/main.ts`、`config.ts` | 進入點與設定 |
+| `server/src/app.ts` | 所有 API 路由（Hono），並提供 `web/` 的靜態檔 |
+| `server/src/store.ts` | JSON 檔儲存：寫入先寫暫存檔再改名，同一個檔案的修改排隊 |
+| `server/src/accounts.ts` | 帳號、登入、審核、部門清單（`users.json`、`logins.json`、`settings.json`） |
+| `server/src/catalog.ts` | 掃描 `data/kbs/` 底下的 llm-wiki 知識庫，處理誰看得到（`kb-access.json`） |
+| `server/src/library.ts` | 每個人的「我的知識庫」與群組（`library/<帳號>.json`） |
+| `web/` | 正式前端。登入、探索、我的知識庫、管理（帳號、知識庫可見範圍）已接 API；對話與其他管理分頁還是佔位 |
 | `lab/ui-prototype/` | 介面原型：對話、探索、我的知識庫、管理四個畫面。全部是假資料（`mock-data.js`），直接用瀏覽器開 `index.html` |
 | `AGENTS.md`、`.guardian/` | guardian 的流程說明與設定 |
 
@@ -79,6 +87,7 @@
 | D16 | 先做網路資料夾連接器 | 最單純，用來走通整條 pipeline |
 | D17 | 部署先用 pm2，同時備好 Dockerfile | Windows 上容器讀網路資料夾與公司憑證較麻煩 |
 | D18 | 主要在電腦上使用；手機只求版面不壞，不做觸控拖曳編群組 | 使用者確認 |
+| D19 | 後端的相依套件用 npm 安裝（`server/package.json`），不像 Deska 把打包好的套件檔放進版控 | 後端不用打包成安裝檔；打包檔裡的第三方程式碼會被 guardian 的靜態檢查誤判 |
 
 ## 非目標
 
