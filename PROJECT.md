@@ -10,11 +10,11 @@
 
 ## 專案階段
 
-探索中。後端骨架已經可以跑：帳號、知識庫目錄、我的知識庫與群組都接上真的資料；資料來源、pipeline、問答還沒做。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
+探索中。後端已經可以跑：帳號、知識庫目錄、我的知識庫與群組、模型端點設定、資料夾來源的定時掃描與取回原始檔；把文件整理進知識庫的 pipeline 與問答還沒做。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
 
 ## 當下方向
 
-依序進行，目前在第 2 步：帳號與知識庫目錄已完成，接下來是 Admin 設定（模型、資料來源）、網路資料夾連接器與 pipeline。
+依序進行，目前在第 2 步：帳號、知識庫目錄、模型端點設定、資料夾來源的掃描與取回都已完成，接下來是 pipeline（轉檔、分類、入庫）。
 
 1. 介面原型（已完成，使用者已確認方向）
 2. 後端骨架：帳號、Admin 設定、網路資料夾連接器、pipeline、進度頁
@@ -50,8 +50,11 @@
 | `server/src/store.ts` | JSON 檔儲存：寫入先寫暫存檔再改名，同一個檔案的修改排隊 |
 | `server/src/accounts.ts` | 帳號、登入、審核、部門清單（`users.json`、`logins.json`、`settings.json`） |
 | `server/src/catalog.ts` | 掃描 `data/kbs/` 底下的 llm-wiki 知識庫，處理誰看得到（`kb-access.json`） |
+| `server/src/models.ts` | 模型端點設定與測試連線（`models.json`，金鑰只存後端） |
+| `server/src/sources.ts` | 資料來源設定、每份文件的狀態（`source-docs/<來源>.json`）、掃描紀錄（`runs.json`）、排程與續跑；原始檔依內容雜湊存在 `originals/` |
+| `server/src/connectors/` | 連接器介面（`types.ts`）與資料夾連接器（`folder.ts`）。新的來源種類實作同一個介面 |
 | `server/src/library.ts` | 每個人的「我的知識庫」與群組（`library/<帳號>.json`） |
-| `web/` | 正式前端。登入、探索、我的知識庫、管理（帳號、知識庫可見範圍）已接 API；對話與其他管理分頁還是佔位 |
+| `web/` | 正式前端。登入、探索、我的知識庫、管理（處理進度、資料來源、模型、知識庫可見範圍、帳號）已接 API；對話還是佔位 |
 | `lab/ui-prototype/` | 介面原型：對話、探索、我的知識庫、管理四個畫面。全部是假資料（`mock-data.js`），直接用瀏覽器開 `index.html` |
 | `AGENTS.md`、`.guardian/` | guardian 的流程說明與設定 |
 

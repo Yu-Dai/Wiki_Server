@@ -7,6 +7,8 @@ import { createApp } from '../src/app.ts';
 import { Catalog } from '../src/catalog.ts';
 import { llmWikiEntry, loadConfig } from '../src/config.ts';
 import { Library } from '../src/library.ts';
+import { Models } from '../src/models.ts';
+import { Sources } from '../src/sources.ts';
 import { JsonStore } from '../src/store.ts';
 
 // 測試用的 git 身分，不依賴這台機器的設定
@@ -23,7 +25,8 @@ export async function makeServer() {
   const store = new JsonStore(dataDir);
   const accounts = new Accounts(store);
   const catalog = await Catalog.open(store, LLM_WIKI_DIR);
-  const app = createApp({ accounts, catalog, library: new Library(store), webDir: WEB_DIR });
+  const sources = new Sources(store);
+  const app = createApp({ accounts, catalog, library: new Library(store), models: new Models(store), sources, webDir: WEB_DIR });
   const { initKb } = (await import(pathToFileURL(llmWikiEntry(LLM_WIKI_DIR)).href)) as { initKb: InitKb };
 
   /** 用 llm-wiki 的 kb init 在 kbs/ 底下建一個真的知識庫。 */
@@ -54,5 +57,5 @@ export async function makeServer() {
     return login.json.token as string;
   };
 
-  return { dataDir, store, accounts, catalog, app, addKb, call, signUp };
+  return { dataDir, store, accounts, catalog, sources, app, addKb, call, signUp };
 }

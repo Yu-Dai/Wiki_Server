@@ -277,3 +277,16 @@ svg.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;str
 .ck input:checked+i{background:var(--blue-solid);border-color:var(--blue-solid);color:var(--on-blue)}
 .ck input:focus-visible+i{outline:2px solid var(--blue);outline-offset:2px}
 .cks{display:grid;gap:10px}
+
+/* 管理：掃描進度、文件清單 */
+.stages.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.line .where.wrap{white-space:normal;overflow-wrap:anywhere}
+.line .acts{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.line small.good{color:var(--ok)}
+.line small.bad-text{color:var(--bad)}
+.btn:disabled{opacity:.45;cursor:default}
+.docs{margin-top:14px;max-height:52vh;overflow-y:auto}
+.doc{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--hair);font-size:13.5px}
+.doc:first-child{border-top:0}
+.doc .mono{overflow-wrap:anywhere}
+.doc small{display:block;font-size:12.5px;color:var(--ink-3)}
