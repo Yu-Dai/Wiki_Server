@@ -6,6 +6,8 @@ import { AccountError, Accounts } from './accounts.ts';
 import type { PublicUser } from './accounts.ts';
 import { Catalog, CatalogError } from './catalog.ts';
 import { Library, LibraryError } from './library.ts';
+import { ModelError, Models } from './models.ts';
+import { SourceError, Sources } from './sources.ts';
 import { StoreError } from './store.ts';
 
 const COOKIE_NAME = 'wiki_login';
@@ -25,7 +27,7 @@ const MIME: Record<string, string> = {
 };
 const ACCOUNT_ERROR_STATUS: Record<string, number> = { login: HTTP_UNAUTHORIZED, pending: HTTP_FORBIDDEN, rejected: HTTP_FORBIDDEN, taken: HTTP_CONFLICT, missing: HTTP_NOT_FOUND, state: HTTP_CONFLICT };
 
-export type Services = { accounts: Accounts; catalog: Catalog; library: Library; webDir: string };
+export type Services = { accounts: Accounts; catalog: Catalog; library: Library; models: Models; sources: Sources; webDir: string };
 type Env = { Variables: { user: PublicUser; token: string } };
 
 const errorBody = (code: string, message: string) => ({ error: { code, message } });
@@ -52,7 +54,7 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-export function createApp({ accounts, catalog, library, webDir }: Services) {
+export function createApp({ accounts, catalog, library, models, sources, webDir }: Services) {
   const app = new Hono<Env>();
   const webRoot = resolve(webDir);
 
@@ -60,6 +62,8 @@ export function createApp({ accounts, catalog, library, webDir }: Services) {
     if (error instanceof AccountError) return c.json(errorBody(error.code, error.message), (ACCOUNT_ERROR_STATUS[error.code] ?? HTTP_BAD_REQUEST) as 400);
     if (error instanceof CatalogError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
     if (error instanceof LibraryError) return c.json(errorBody('library', error.message), HTTP_BAD_REQUEST);
+    if (error instanceof ModelError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
+    if (error instanceof SourceError) return c.json(errorBody(error.code, error.message), ({ missing: HTTP_NOT_FOUND, busy: HTTP_CONFLICT, field: HTTP_BAD_REQUEST }[error.code]) as 400);
     if (error instanceof StoreError) return c.json(errorBody('store', error.message), HTTP_ERROR);
     console.error(error);
     return c.json(errorBody('internal', '伺服器發生沒有預期到的錯誤，細節已記在伺服器的紀錄裡。'), HTTP_ERROR);
@@ -119,6 +123,22 @@ export function createApp({ accounts, catalog, library, webDir }: Services) {
     problems: catalog.problems,
   }));
   app.put('/api/admin/kbs/:name/access', async (c) => c.json({ access: await catalog.setAccess(c.req.param('name'), await jsonBody(c.req.raw)) }));
+
+  app.get('/api/admin/models', (c) => c.json({ models: models.list() }));
+  app.post('/api/admin/models', async (c) => c.json({ model: await models.save(await jsonBody(c.req.raw)) }, HTTP_CREATED));
+  app.put('/api/admin/models/:id', async (c) => c.json({ model: await models.save(await jsonBody(c.req.raw), c.req.param('id')) }));
+  app.delete('/api/admin/models/:id', async (c) => { await models.remove(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/admin/models/:id/test', async (c) => c.json({ result: await models.test(c.req.param('id')) }));
+
+  app.get('/api/admin/sources', (c) => c.json({ sources: sources.list() }));
+  app.post('/api/admin/sources', async (c) => c.json({ source: await sources.save(await jsonBody(c.req.raw)) }, HTTP_CREATED));
+  app.put('/api/admin/sources/:id', async (c) => c.json({ source: await sources.save(await jsonBody(c.req.raw), c.req.param('id')) }));
+  app.delete('/api/admin/sources/:id', async (c) => { await sources.remove(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/admin/sources/:id/scan', async (c) => c.json({ run: await sources.scan(c.req.param('id')) }, HTTP_CREATED));
+  app.get('/api/admin/sources/:id/docs', (c) => c.json(sources.docs(c.req.param('id'), {
+    status: c.req.query('status'), offset: Number(c.req.query('offset') ?? 0) || 0, limit: Number(c.req.query('limit') ?? 0) || undefined,
+  })));
+  app.get('/api/admin/runs', (c) => c.json({ runs: sources.runs() }));
 
   app.all('/api/*', (c) => c.json(errorBody('missing', '沒有這個 API。'), HTTP_NOT_FOUND));
 

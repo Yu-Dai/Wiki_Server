@@ -1,12 +1,12 @@
-/* 前端：登入、探索、我的知識庫、管理（帳號與知識庫可見範圍）已接上後端 API。對話、資料來源、處理進度尚未製作。 */
+/* 前端：登入、探索、我的知識庫、管理（帳號、知識庫可見範圍、資料來源、掃描進度、模型端點）已接上後端 API。對話尚未製作。 */
 (() => {
   const main = document.getElementById('main');
   const layer = document.getElementById('layer');
   const nav = document.getElementById('nav');
   const state = {
     me: null, status: null, authMode: 'login', authError: '', authNote: '',
-    view: 'market', dept: 'all', q: '', adminTab: 'users', sheet: null,
-    kbs: [], mine: [], users: [], adminKbs: [], problems: [],
+    view: 'market', dept: 'all', q: '', adminTab: 'pipeline', sheet: null,
+    kbs: [], mine: [], users: [], adminKbs: [], problems: [], sources: [], runs: [], models: [], modelTests: {},
   };
 
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -15,6 +15,11 @@
   const deptLabel = (d) => d || '沒有填部門';
   const levelLabel = (l) => ({ public: '公開', internal: '內部', confidential: '機密' }[l] ?? l);
   const day = (iso) => (iso ? iso.slice(0, 10) : '');
+  const SCAN_REFRESH_MS = 1500;
+  const two = (n) => String(n).padStart(2, '0');
+  /** 本地時間的「月/日 時:分」。 */
+  const when = (iso) => { if (!iso) return '還沒有'; const d = new Date(iso); return `${two(d.getMonth() + 1)}/${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
+  const every = (minutes) => (minutes === 0 ? '只手動掃描' : minutes % 1440 === 0 ? `每 ${minutes / 1440} 天` : minutes % 60 === 0 ? `每 ${minutes / 60} 小時` : `每 ${minutes} 分鐘`);
   const appIcon = (kb, cls = '') => `<span class="app-icon ${cls}" style="--tone:${esc(kb.tone)}" aria-hidden="true"><svg><use href="#g-${esc(kb.glyph)}"/></svg></span>`;
   const sw = (act, arg, on, label) => `<label class="sw"><input class="sw-in" type="checkbox" data-change="${act}" data-arg="${esc(arg)}" ${on ? 'checked' : ''} aria-label="${esc(label)}"><span class="sw-track"></span></label>`;
 
@@ -46,8 +51,25 @@
     if (state.me.role === 'admin') await loadAdmin();
   }
   async function loadAdmin() {
-    const [users, kbs, status] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/kbs'), api('GET', '/api/status')]);
-    state.users = users.users; state.adminKbs = kbs.kbs; state.problems = kbs.problems; state.status = status;
+    const [users, kbs, status, models] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/kbs'), api('GET', '/api/status'), api('GET', '/api/admin/models')]);
+    state.users = users.users; state.adminKbs = kbs.kbs; state.problems = kbs.problems; state.status = status; state.models = models.models;
+    await loadScans();
+  }
+  async function loadScans() {
+    const [sources, runs] = await Promise.all([api('GET', '/api/admin/sources'), api('GET', '/api/admin/runs')]);
+    state.sources = sources.sources; state.runs = runs.runs;
+    watchScans();
+  }
+  /** 有掃描在進行、而且管理員正看著相關分頁時，每隔一小段時間更新一次數字。 */
+  let scanTimer;
+  function watchScans() {
+    clearTimeout(scanTimer);
+    if (!state.runs.some((r) => r.state === 'running')) return;
+    scanTimer = setTimeout(async () => {
+      if (!state.me || state.me.role !== 'admin') return;
+      await run(loadScans);
+      if (state.view === 'admin' && ['pipeline', 'sources'].includes(state.adminTab) && !state.sheet) render();
+    }, SCAN_REFRESH_MS);
   }
   const saveMine = () => run(async () => { state.mine = (await api('PUT', '/api/library', { items: state.mine })).items; });
 
@@ -194,12 +216,65 @@
     return `<section class="panel glass"><h2>知識庫</h2>${rows || '<p class="hint">後端的資料夾裡還沒有知識庫。資料來源與自動整理會在之後的階段接上。</p>'}</section>
       ${problems ? `<section class="panel glass"><h2>沒有載入的資料夾 <span class="count">${state.problems.length}</span></h2><div class="need">${problems}</div></section>` : ''}`;
   }
-  const adminLater = (what) => `<section class="panel glass"><h2>${what}</h2><p class="hint">這個部分還在製作，會在之後的階段接上。</p></section>`;
+  const RUN_STATE = { running: ['進行中', ''], done: ['完成', 'ok'], failed: ['失敗', 'bad'], interrupted: ['被中斷', 'warn'] };
+  const TRIGGER = { manual: '手動', schedule: '排程', resume: '接續上次' };
+  function runCounts(r) {
+    const c = r.counts;
+    const parts = [`找到 ${c.found} 份`, c.added && `新增 ${c.added}`, c.changed && `有變動 ${c.changed}`, c.removed && `來源已刪除 ${c.removed}`, c.failed && `沒取回 ${c.failed}`].filter(Boolean);
+    return parts.join('，');
+  }
+  function adminPipeline() {
+    const sum = (k) => state.sources.reduce((n, s) => n + s.docs[k], 0);
+    const stages = [['等待整理', sum('waiting'), ''], ['沒有取回', sum('failed'), 'hold'], ['來源已刪除', sum('removed'), '']]
+      .map(([name, n, cls]) => `<div class="stage ${n ? cls : 'zero'}"><b>${n}</b><span>${name}</span></div>`).join('');
+    const running = state.runs.filter((r) => r.state === 'running').map((r) => {
+      const done = r.counts.fetched + r.counts.failed;
+      const listing = r.phase === 'listing';
+      return `<div class="q"><span class="tag">${TRIGGER[r.trigger]}</span><div><div class="q-name">${esc(r.sourceName)}<small>${listing ? '正在列出來源裡的文件' : `正在取回原始檔，${esc(runCounts(r))}`}</small></div>
+        <div class="bar"><i style="width:${listing || !r.toFetch ? 0 : Math.round(done / r.toFetch * 100)}%"></i></div></div><span class="q-num">${listing ? '' : `${done} / ${r.toFetch}`}</span></div>`;
+    }).join('');
+    const past = state.runs.filter((r) => r.state !== 'running').map((r) => {
+      const [label, cls] = RUN_STATE[r.state];
+      const errors = r.errors.map((e) => `<small class="mono">${esc(e.key)}：${esc(e.message)}</small>`).join('');
+      return `<div class="line"><span class="tag ${cls}">${label}</span><div><b>${esc(r.sourceName)}</b><small>${TRIGGER[r.trigger]}，${esc(when(r.startedAt))}</small></div>
+        <div class="where wrap">${esc(r.error ?? runCounts(r))}${errors}</div><span></span></div>`;
+    }).join('');
+    return `<section class="panel glass"><h2>文件現在在哪一步</h2><div class="stages three">${stages}</div>
+      <p class="hint">「等待整理」是已經取回原始檔的文件。轉檔、分類與寫進知識庫還在製作，接上之後會從這裡繼續往下走。</p></section>
+      <section class="panel glass"><h2>正在掃描</h2>${running || '<p class="hint">目前沒有掃描在進行。</p>'}</section>
+      <section class="panel glass"><h2>最近的掃描</h2><div class="list">${past || '<p class="hint">還沒有掃描紀錄。到「資料來源」新增一個來源並掃描。</p>'}</div></section>`;
+  }
+  function adminSources() {
+    const rows = state.sources.map((s) => {
+      const state_ = s.running ? ['掃描中', ''] : !s.enabled ? ['已停用', 'warn'] : s.docs.failed ? ['有文件沒取回', 'bad'] : ['正常', 'ok'];
+      return `<div class="line"><span class="tag ${state_[1]}">${state_[0]}</span><div><b>${esc(s.name)}</b><small>${s.docs.waiting + s.docs.failed} 份文件${s.extensions.length ? `，只收 ${esc(s.extensions.join('、'))}` : ''}</small></div>
+        <div class="where mono">${esc(s.path)}<small>${esc(every(s.intervalMinutes))}，上次掃描 ${esc(when(s.lastScanAt))}</small></div>
+        <div class="acts" style="margin:0"><button class="btn primary small" data-act="scan" data-arg="${s.id}" ${s.running ? 'disabled' : ''}>立即掃描</button>
+        <button class="btn small" data-act="docs" data-arg="${s.id}">看文件</button><button class="btn small" data-act="source" data-arg="${s.id}">修改</button></div></div>`;
+    }).join('');
+    return `<section class="panel glass"><h2 style="justify-content:space-between">監看中的資料來源
+      <button class="btn primary small" data-act="source" data-arg="">${ic('plus')}新增來源</button></h2>
+      <div class="list">${rows || '<p class="hint">還沒有資料來源。新增一個資料夾，後端會定時去看有沒有新的或變動的文件。</p>'}</div>
+      <p class="hint">目前支援資料夾（包含網路資料夾）。SVN、Bitbucket、Jira、SharePoint 之後接上。</p></section>`;
+  }
+  function adminModels() {
+    const rows = state.models.map((m) => {
+      const t = state.modelTests[m.id];
+      const result = t === 'testing' ? '<small>測試中</small>' : t ? `<small class="${t.ok ? 'good' : 'bad-text'}">${esc(t.message)}${t.ok ? `（${t.ms} 毫秒）` : ''}</small>` : '';
+      return `<div class="line"><b>${esc(m.name)}</b><div class="mono">${esc(m.model)}<small>同時 ${m.concurrency} 個請求</small></div>
+        <div class="where wrap mono">${esc(m.baseUrl)}<small>${m.hasKey ? `金鑰放在 ${esc(m.apiKeyHeader)}` : '沒有設定金鑰'}</small>${result}</div>
+        <div class="acts" style="margin:0"><button class="btn small" data-act="model-test" data-arg="${m.id}" ${t === 'testing' ? 'disabled' : ''}>測試連線</button>
+        <button class="btn small" data-act="model" data-arg="${m.id}">修改</button></div></div>`;
+    }).join('');
+    return `<section class="panel glass"><h2 style="justify-content:space-between">模型端點
+      <button class="btn primary small" data-act="model" data-arg="">${ic('plus')}新增端點</button></h2>
+      <div class="list">${rows || '<p class="hint">還沒有模型端點。新增一個 OpenAI 相容的端點，之後整理文件與回答問題都會用它。</p>'}</div></section>`;
+  }
   function viewAdmin() {
     if (state.me.role !== 'admin') return '<div class="view"><div class="empty glass">這一頁只有管理員可以使用。</div></div>';
-    const tabs = [['users', '帳號'], ['kbs', '知識庫'], ['sources', '資料來源'], ['pipeline', '處理進度'], ['models', '模型']];
-    const body = { users: adminUsers, kbs: adminKbs, sources: () => adminLater('資料來源'), pipeline: () => adminLater('處理進度'), models: () => adminLater('模型') }[state.adminTab]();
-    return `<div class="view"><div class="view-head"><div><h1>管理</h1><p>審核帳號，決定每個知識庫誰看得到。</p></div>
+    const tabs = [['pipeline', '處理進度'], ['sources', '資料來源'], ['models', '模型'], ['kbs', '知識庫'], ['users', '帳號']];
+    const body = { users: adminUsers, kbs: adminKbs, sources: adminSources, pipeline: adminPipeline, models: adminModels }[state.adminTab]();
+    return `<div class="view"><div class="view-head"><div><h1>管理</h1><p>設定要監看的資料來源與模型，看文件處理到哪裡，審核帳號。</p></div>
       <div class="pills glass" role="group" aria-label="管理分頁">${tabs.map(([id, name]) =>
         `<button data-act="admin-tab" data-arg="${id}" aria-pressed="${state.adminTab === id}">${name}</button>`).join('')}</div></div>${body}</div>`;
   }
@@ -246,10 +321,52 @@
         ${s.error ? `<div class="form-error" role="alert">${esc(s.error)}</div>` : ''}</div>
       <div class="sheet-actions"><button class="btn primary" type="submit">儲存設定</button><button class="btn" type="button" data-act="close">取消</button></div></form>`;
   }
+  const val = (s, k) => esc(s.fields[k] ?? '');
+  const sheetError = (s) => (s.error ? `<div class="form-error" role="alert">${esc(s.error)}</div>` : '');
+  const sheetButtons = (s, what) => `<div class="sheet-actions"><button class="btn primary" type="submit">${s.id ? '儲存' : what}</button><button class="btn" type="button" data-act="close">取消</button>
+    ${s.id ? `<button class="btn danger" type="button" data-act="${s.type}-remove" style="margin-left:auto">移除</button>` : ''}</div>`;
+  function sheetSource(s) {
+    return `<form class="sheet glass" id="source-form" role="dialog" aria-modal="true" aria-label="資料來源">${closeX}
+      <h2 style="font-size:23px;font-weight:600">${s.id ? '修改資料來源' : '新增資料來源'}</h2>
+      <div class="form"><label>名稱<input name="name" value="${val(s, 'name')}" placeholder="例如：韌體部共用文件" maxlength="60"></label>
+      <label>資料夾位置<input class="mono" name="path" value="${val(s, 'path')}" placeholder="\\\\fileserver\\share\\docs" spellcheck="false"></label>
+      <label>只收哪些副檔名（留空代表全部都收）<input class="mono" name="extensions" value="${val(s, 'extensions')}" placeholder="pdf, docx, pptx, xlsx, md" spellcheck="false"></label>
+      <label>每隔幾分鐘自動掃描（填 0 代表只手動掃描）<input name="intervalMinutes" inputmode="numeric" value="${val(s, 'intervalMinutes')}"></label>
+      <label class="ck"><input type="checkbox" name="enabled" ${s.fields.enabled ? 'checked' : ''}><i>${ic('tick')}</i>啟用自動掃描</label>
+      ${sheetError(s)}</div>
+      <p class="hint">位置是後端那台電腦看到的路徑，而且執行後端的帳號要有權限讀取。儲存時會先確認讀得到。</p>
+      ${sheetButtons(s, '新增來源')}</form>`;
+  }
+  function sheetModel(s) {
+    return `<form class="sheet glass" id="model-form" role="dialog" aria-modal="true" aria-label="模型端點">${closeX}
+      <h2 style="font-size:23px;font-weight:600">${s.id ? '修改模型端點' : '新增模型端點'}</h2>
+      <div class="form"><label>名稱<input name="name" value="${val(s, 'name')}" placeholder="例如：主要模型" maxlength="60"></label>
+      <label>端點網址（OpenAI 相容）<input class="mono" name="baseUrl" value="${val(s, 'baseUrl')}" placeholder="http://10.0.0.5:8000/v1" spellcheck="false"></label>
+      <label>模型名稱<input class="mono" name="model" value="${val(s, 'model')}" spellcheck="false"></label>
+      <label>金鑰${s.hasKey ? '（留空代表沿用現在的金鑰）' : '（端點不需要就留空）'}<input class="mono" name="apiKey" type="password" autocomplete="off" value=""></label>
+      <label>金鑰放在哪個標頭<input class="mono" name="apiKeyHeader" value="${val(s, 'apiKeyHeader')}" spellcheck="false"></label>
+      <label>同時最多幾個請求<input name="concurrency" inputmode="numeric" value="${val(s, 'concurrency')}"></label>
+      ${sheetError(s)}</div>
+      <p class="hint">標頭是 Authorization 時會自動在金鑰前面加上 Bearer。金鑰存在後端，不會再顯示出來。</p>
+      ${sheetButtons(s, '新增端點')}</form>`;
+  }
+  const DOC_STATUS = { waiting: ['等待整理', ''], failed: ['沒有取回', 'bad'], removed: ['來源已刪除', 'warn'] };
+  function sheetDocs(s) {
+    const source = state.sources.find((x) => x.id === s.id);
+    const filters = [['', '全部'], ['waiting', '等待整理'], ['failed', '沒有取回'], ['removed', '來源已刪除']].map(([id, name]) =>
+      `<button type="button" data-act="docs-filter" data-arg="${id}" aria-pressed="${s.status === id}">${name}</button>`).join('');
+    const rows = s.docs === null ? '<p class="hint">正在讀取。</p>' : s.docs.length ? s.docs.map((d) => { const [label, cls] = DOC_STATUS[d.status];
+      return `<div class="doc"><span class="tag ${cls}">${label}</span><div class="mono">${esc(d.key)}${d.error ? `<small>${esc(d.error)}</small>` : ''}</div><small>${esc(when(d.fetchedAt))}</small></div>`; }).join('')
+      : '<p class="hint">沒有符合的文件。</p>';
+    return `<div class="sheet wide glass" role="dialog" aria-modal="true" aria-label="文件清單">${closeX}
+      <h2 style="font-size:23px;font-weight:600">${esc(source?.name ?? '')}的文件</h2>
+      <div class="choice" style="margin-top:14px">${filters}</div><div class="docs">${rows}</div>
+      ${s.docs && s.total > s.docs.length ? `<p class="hint">共 ${s.total} 份，這裡只列出前 ${s.docs.length} 份。</p>` : ''}</div>`;
+  }
   function renderLayer() {
     const s = state.sheet;
     if (!s) { layer.innerHTML = ''; return; }
-    const html = s.type === 'kb' ? sheetKb(s) : s.type === 'group' ? sheetGroup(s.group) : sheetAccess(s);
+    const html = { kb: () => sheetKb(s), group: () => sheetGroup(s.group), access: () => sheetAccess(s), source: () => sheetSource(s), model: () => sheetModel(s), docs: () => sheetDocs(s) }[s.type]();
     layer.innerHTML = `<div class="overlay" data-overlay>${html}</div>`;
   }
 
@@ -300,8 +417,54 @@
       await run(loadAdmin);
     },
     access: (name) => { const a = state.adminKbs.find((k) => k.name === name).access; state.sheet = { type: 'access', name, scope: a.scope, departments: [...a.departments], users: [...a.users], error: '' }; },
+    scan: async (id) => { if (await run(() => api('POST', `/api/admin/sources/${id}/scan`))) toast('開始掃描，進度在「處理進度」'); await run(loadScans); },
+    source: (id) => {
+      const s = state.sources.find((x) => x.id === id);
+      state.sheet = { type: 'source', id, error: '', fields: s ? { name: s.name, path: s.path, extensions: s.extensions.join(', '), intervalMinutes: s.intervalMinutes, enabled: s.enabled }
+        : { name: '', path: '', extensions: '', intervalMinutes: 30, enabled: true } };
+    },
+    model: (id) => {
+      const m = state.models.find((x) => x.id === id);
+      state.sheet = { type: 'model', id, error: '', hasKey: m?.hasKey ?? false, fields: m ? { name: m.name, baseUrl: m.baseUrl, model: m.model, apiKeyHeader: m.apiKeyHeader, concurrency: m.concurrency }
+        : { name: '', baseUrl: '', model: '', apiKeyHeader: 'Authorization', concurrency: 2 } };
+    },
+    'source-remove': () => removeSetting('sources', '資料來源'),
+    'model-remove': () => removeSetting('models', '模型端點'),
+    'model-test': async (id) => {
+      state.modelTests[id] = 'testing'; render();
+      const done = await run(() => api('POST', `/api/admin/models/${id}/test`));
+      if (done) state.modelTests[id] = done.result; else delete state.modelTests[id];
+    },
+    docs: (id) => { state.sheet = { type: 'docs', id, status: '', docs: null, total: 0 }; loadDocs(); },
+    'docs-filter': (status) => { state.sheet.status = status; state.sheet.docs = null; loadDocs(); },
     'access-scope': (scope) => { readAccessForm(); state.sheet.scope = scope; state.sheet.error = ''; },
   };
+  function loadDocs() {
+    const sheet = state.sheet;
+    run(async () => {
+      const got = await api('GET', `/api/admin/sources/${sheet.id}/docs?status=${sheet.status}`);
+      sheet.docs = got.docs; sheet.total = got.total;
+      if (state.sheet === sheet) renderLayer();
+    });
+  }
+  /** 移除按兩次才生效：第一次只把按鈕換成確認的字樣。 */
+  async function removeSetting(kind, label) {
+    const s = state.sheet;
+    if (!s.confirming) { s.confirming = true; s.error = `再按一次「移除」就會移除這個${label}。${kind === 'sources' ? '已經取回的原始檔會留著。' : ''}`; return; }
+    try { await api('DELETE', `/api/admin/${kind}/${s.id}`); state.sheet = null; await loadAdmin(); toast(`已移除${label}`); } catch (e) { s.error = e.message; }
+  }
+  /** 資料來源與模型端點的表單：新增或修改後關閉；失敗時把原因留在表單裡。 */
+  async function submitSetting(form, kind) {
+    const s = state.sheet;
+    const f = Object.fromEntries(new FormData(form));
+    if (kind === 'sources') f.enabled = form.enabled.checked;
+    s.fields = { ...f }; s.confirming = false;
+    try {
+      await api(s.id ? 'PUT' : 'POST', `/api/admin/${kind}${s.id ? `/${s.id}` : ''}`, f);
+      state.sheet = null; await loadAdmin(); toast('已儲存');
+    } catch (e) { s.error = e.message; }
+    render();
+  }
   function readAccessForm() {
     const form = document.getElementById('access-form'), s = state.sheet;
     if (!form || s?.type !== 'access') return;
@@ -323,6 +486,8 @@
   document.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (ev.target.id === 'auth-form') return submitAuth(ev.target);
+    if (ev.target.id === 'source-form') return submitSetting(ev.target, 'sources');
+    if (ev.target.id === 'model-form') return submitSetting(ev.target, 'models');
     if (ev.target.id === 'dept-form') {
       const departments = ev.target.departments.value.split('\n').map((x) => x.trim()).filter(Boolean);
       const saved = await run(() => api('PUT', '/api/admin/departments', { departments }));
