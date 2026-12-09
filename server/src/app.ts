@@ -1,0 +1,135 @@
+// HTTP 介面：/api/* 是 JSON API，其餘路徑提供前端的靜態檔。
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, resolve, sep } from 'node:path';
+import { Hono } from 'hono';
+import { AccountError, Accounts } from './accounts.ts';
+import type { PublicUser } from './accounts.ts';
+import { Catalog, CatalogError } from './catalog.ts';
+import { Library, LibraryError } from './library.ts';
+import { StoreError } from './store.ts';
+
+const COOKIE_NAME = 'wiki_login';
+const COOKIE_MAX_AGE_SEC = 30 * 86_400;
+const BEARER_PREFIX = 'Bearer ';
+const HTTP_BAD_REQUEST = 400;
+const HTTP_UNAUTHORIZED = 401;
+const HTTP_FORBIDDEN = 403;
+const HTTP_NOT_FOUND = 404;
+const HTTP_CONFLICT = 409;
+const HTTP_ERROR = 500;
+const HTTP_CREATED = 201;
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
+};
+const ACCOUNT_ERROR_STATUS: Record<string, number> = { login: HTTP_UNAUTHORIZED, pending: HTTP_FORBIDDEN, rejected: HTTP_FORBIDDEN, taken: HTTP_CONFLICT, missing: HTTP_NOT_FOUND, state: HTTP_CONFLICT };
+
+export type Services = { accounts: Accounts; catalog: Catalog; library: Library; webDir: string };
+type Env = { Variables: { user: PublicUser; token: string } };
+
+const errorBody = (code: string, message: string) => ({ error: { code, message } });
+
+function tokenOf(request: Request): string | undefined {
+  const auth = request.headers.get('authorization');
+  if (auth?.startsWith(BEARER_PREFIX)) return auth.slice(BEARER_PREFIX.length).trim();
+  for (const part of (request.headers.get('cookie') ?? '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0 && part.slice(0, eq).trim() === COOKIE_NAME) return part.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+const cookie = (value: string, maxAge: number) => `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+
+async function jsonBody(request: Request): Promise<Record<string, unknown>> {
+  // 只收 JSON：瀏覽器的表單送不出這種請求，別的網站沒辦法借使用者的登入狀態來呼叫
+  if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) {
+    throw new AccountError('field', '請求的 Content-Type 必須是 application/json。');
+  }
+  const body = await request.json().catch(() => null);
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new AccountError('field', '請求內容必須是 JSON 物件。');
+  return body as Record<string, unknown>;
+}
+
+export function createApp({ accounts, catalog, library, webDir }: Services) {
+  const app = new Hono<Env>();
+  const webRoot = resolve(webDir);
+
+  app.onError((error, c) => {
+    if (error instanceof AccountError) return c.json(errorBody(error.code, error.message), (ACCOUNT_ERROR_STATUS[error.code] ?? HTTP_BAD_REQUEST) as 400);
+    if (error instanceof CatalogError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
+    if (error instanceof LibraryError) return c.json(errorBody('library', error.message), HTTP_BAD_REQUEST);
+    if (error instanceof StoreError) return c.json(errorBody('store', error.message), HTTP_ERROR);
+    console.error(error);
+    return c.json(errorBody('internal', '伺服器發生沒有預期到的錯誤，細節已記在伺服器的紀錄裡。'), HTTP_ERROR);
+  });
+
+  // ---- 不用登入 ----
+  app.get('/api/status', (c) => c.json({ needsFirstAdmin: accounts.isEmpty(), departments: accounts.departments() }));
+  app.post('/api/register', async (c) => c.json({ user: await accounts.register(await jsonBody(c.req.raw)) }, HTTP_CREATED));
+  app.post('/api/login', async (c) => {
+    const body = await jsonBody(c.req.raw);
+    const { token, user } = await accounts.login(body.account, body.password);
+    c.header('Set-Cookie', cookie(token, COOKIE_MAX_AGE_SEC));
+    return c.json({ user, token });
+  });
+
+  // ---- 需要登入 ----
+  app.use('/api/*', async (c, next) => {
+    const token = tokenOf(c.req.raw);
+    const user = accounts.authenticate(token);
+    if (!user || !token) return c.json(errorBody('unauthenticated', '請先登入。'), HTTP_UNAUTHORIZED);
+    c.set('user', user);
+    c.set('token', token);
+    await next();
+  });
+  app.get('/api/me', (c) => c.json({ user: c.get('user') }));
+  app.post('/api/logout', async (c) => {
+    await accounts.logout(c.get('token'));
+    c.header('Set-Cookie', cookie('', 0));
+    return c.json({ ok: true });
+  });
+  app.get('/api/kbs', (c) => c.json({ kbs: catalog.listFor(c.get('user')) }));
+  app.get('/api/kbs/:name', (c) => {
+    const kb = catalog.detailFor(c.get('user'), c.req.param('name'));
+    return kb ? c.json({ kb }) : c.json(errorBody('missing', '沒有這個知識庫，或你沒有權限查看。'), HTTP_NOT_FOUND);
+  });
+  const visibleTo = (user: PublicUser) => new Set(catalog.listFor(user).map((k) => k.name));
+  app.get('/api/library', (c) => c.json({ items: library.get(c.get('user').account, visibleTo(c.get('user'))) }));
+  app.put('/api/library', async (c) => {
+    const body = await jsonBody(c.req.raw);
+    return c.json({ items: await library.put(c.get('user').account, body.items, visibleTo(c.get('user'))) });
+  });
+
+  // ---- 管理員 ----
+  app.use('/api/admin/*', async (c, next) => {
+    if (c.get('user').role !== 'admin') return c.json(errorBody('forbidden', '這個功能只有管理員可以使用。'), HTTP_FORBIDDEN);
+    await next();
+  });
+  app.get('/api/admin/users', (c) => c.json({ users: accounts.list() }));
+  app.post('/api/admin/users/:account/:decision', async (c) => {
+    const decision = c.req.param('decision');
+    if (decision !== 'approve' && decision !== 'reject') return c.json(errorBody('missing', '只能是 approve 或 reject。'), HTTP_NOT_FOUND);
+    return c.json({ user: await accounts.review(c.req.param('account'), decision) });
+  });
+  app.put('/api/admin/departments', async (c) => c.json({ departments: await accounts.setDepartments((await jsonBody(c.req.raw)).departments) }));
+  app.get('/api/admin/kbs', (c) => c.json({
+    kbs: catalog.listFor(c.get('user')).map((kb) => ({ ...kb, access: catalog.accessOf(kb.name) })),
+    problems: catalog.problems,
+  }));
+  app.put('/api/admin/kbs/:name/access', async (c) => c.json({ access: await catalog.setAccess(c.req.param('name'), await jsonBody(c.req.raw)) }));
+
+  app.all('/api/*', (c) => c.json(errorBody('missing', '沒有這個 API。'), HTTP_NOT_FOUND));
+
+  // ---- 前端靜態檔 ----
+  app.get('*', (c) => {
+    const rel = decodeURIComponent(new URL(c.req.url).pathname).replace(/^\/+/, '') || 'index.html';
+    const abs = resolve(webRoot, rel);
+    if (abs !== webRoot && !abs.startsWith(webRoot + sep)) return c.text('Not found', HTTP_NOT_FOUND);
+    if (!existsSync(abs) || !statSync(abs).isFile()) return c.text('Not found', HTTP_NOT_FOUND);
+    return c.body(readFileSync(abs), 200, { 'Content-Type': MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  });
+
+  return app;
+}
