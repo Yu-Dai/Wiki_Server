@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { PublicUser } from './accounts.ts';
 import { llmWikiEntry } from './config.ts';
+import type { WikiIngest } from './ingest.ts';
 import type { JsonStore } from './store.ts';
 
 const KBS_DIR = 'kbs';
@@ -19,7 +20,7 @@ const NO_DEPARTMENT = '';
 const ICON_TONES = ['#3478F6', '#5E5CE6', '#30B0C7', '#FF9F0A', '#34C759', '#8E8E93', '#00A676', '#FF453A', '#BF5AF2', '#FF2D55', '#AC8E68', '#64D2FF', '#0A84FF', '#32ADE6'];
 const ICON_GLYPHS = ['chip', 'layers', 'link', 'bolt', 'code', 'doc', 'grid', 'pulse', 'box', 'check', 'bug', 'wave', 'flag', 'shield', 'server'];
 
-type LlmWiki = {
+type LlmWiki = WikiIngest & {
   validateKbJson: (text: string) => { meta: Record<string, unknown> | null; issues: { level: string; message: string }[] };
   readSearchIndex: (root: string) => { pages?: unknown[] } | null;
   readProvenance: (root: string) => { sources: Record<string, unknown> };
@@ -69,7 +70,8 @@ function gitLog(root: string, limit: number): KbHistoryEntry[] {
 
 export class Catalog {
   private readonly store: JsonStore;
-  private readonly wiki: LlmWiki;
+  /** llm-wiki 的核心函式庫；知識庫的讀寫都透過它 */
+  readonly wiki: LlmWiki;
   /** 上一次掃描時沒有通過檢查而略過的資料夾 */
   problems: KbProblem[] = [];
 

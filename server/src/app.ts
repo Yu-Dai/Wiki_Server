@@ -99,7 +99,7 @@ export function createApp({ accounts, catalog, library, models, sources, pipelin
   app.get('/api/kbs', (c) => c.json({ kbs: catalog.listFor(c.get('user')) }));
   app.get('/api/kbs/:name', (c) => {
     const kb = catalog.detailFor(c.get('user'), c.req.param('name'));
-    return kb ? c.json({ kb }) : c.json(errorBody('missing', '沒有這個知識庫，或你沒有權限查看。'), HTTP_NOT_FOUND);
+    return kb ? c.json({ kb: { ...kb, updates: pipeline.updatesOf(kb.name) } }) : c.json(errorBody('missing', '沒有這個知識庫，或你沒有權限查看。'), HTTP_NOT_FOUND);
   });
   const visibleTo = (user: PublicUser) => new Set(catalog.listFor(user).map((k) => k.name));
   app.get('/api/library', (c) => c.json({ items: library.get(c.get('user').account, visibleTo(c.get('user'))) }));

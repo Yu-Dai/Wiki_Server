@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Converter } from '../src/convert.ts';
+import type { Ingester } from '../src/ingest.ts';
 import { Llm } from '../src/llm.ts';
 import { Pipeline } from '../src/pipeline.ts';
 import { loadConfig } from '../src/config.ts';
@@ -38,7 +39,7 @@ test('pipeline：轉檔後分類到既有的知識庫；不支援與轉不了的
   s.model.reply = () => '好的，結果如下：\n```json\n{"choice": "kb:fw-boot", "reason": "在講開機"}\n```';
   await runOnce(s, { 'boot.md': '# 開機流程\n先初始化時脈。', 'reg.csv': 'addr,name\n0x00,CTRL\n', 'old.doc': 'x', 'photo.png': Buffer.from([0x89, 0x50, 0, 0, 1]), 'bad.pdf': Buffer.from([0, 1, 2]) });
 
-  assert.deepEqual(stageOf(s), { 'bad.pdf': 'failed', 'boot.md': 'ingest', 'old.doc': 'failed', 'photo.png': 'skipped', 'reg.csv': 'ingest' });
+  assert.deepEqual(stageOf(s), { 'bad.pdf': 'failed', 'boot.md': 'done', 'old.doc': 'failed', 'photo.png': 'skipped', 'reg.csv': 'done' });
   const items = Object.fromEntries(s.pipeline.items().map((i) => [i.key, i]));
   assert.equal(items['boot.md'].kb, 'fw-boot');
   assert.equal(items['boot.md'].text, items['boot.md'].original, '本來就是文字的檔案不用轉');
@@ -46,9 +47,10 @@ test('pipeline：轉檔後分類到既有的知識庫；不支援與轉不了的
   assert.match(items['old.doc'].error!, /舊格式.*另存成 \.docx/);
   assert.match(items['bad.pdf'].error!, /不是 PDF/);
   assert.match(items['photo.png'].error!, /不支援 \.png/);
-  assert.equal(s.model.prompts.length, 2, '只有轉成功的文件才問模型');
-  assert.match(s.model.prompts[0], /kb:fw-boot｜開機流程/);
-  assert.match(s.model.prompts.find((p) => p.includes('boot.md'))!, /先初始化時脈/);
+  const asked = s.model.prompts.filter((p) => p.includes('## 要分類的文件'));
+  assert.equal(asked.length, 2, '只有轉成功的文件才問模型');
+  assert.match(asked[0], /kb:fw-boot｜開機流程/);
+  assert.match(asked.find((p) => p.includes('boot.md'))!, /先初始化時脈/);
 });
 
 test('pipeline：沒有合適的知識庫時提案，批准後建立知識庫，文件往下走', async () => {
@@ -73,8 +75,9 @@ test('pipeline：沒有合適的知識庫時提案，批准後建立知識庫，
   assert.equal(ok.json.kb.title, '韌體筆記（改過）');
   assert.equal(ok.json.kb.owner, 'admin');
   assert.equal(existsSync(join(s.dataDir, 'kbs', 'fw-notes', 'kb.json')), true);
+  await s.pipeline.whenIdle();
   status = (await s.call('GET', '/api/admin/pipeline', { token })).json.pipeline;
-  assert.deepEqual([status.stages.approval, status.stages.ingest, status.proposals.length], [0, 3, 0]);
+  assert.deepEqual([status.stages.approval, status.stages.done, status.proposals.length], [0, 3, 0]);
   assert.equal(s.pipeline.items().every((i) => i.kb === 'fw-notes'), true);
 });
 
@@ -87,7 +90,8 @@ test('pipeline：提案可以改放到既有知識庫，或整個不收', async 
   const first = s.pipeline.status().proposals[0];
   assert.equal((await s.call('POST', `/api/admin/pipeline/proposals/${first.id}/assign`, { token, body: { kb: 'nope' } })).status, 400);
   assert.equal((await s.call('POST', `/api/admin/pipeline/proposals/${first.id}/assign`, { token, body: { kb: 'other' } })).status, 200);
-  assert.deepEqual(s.pipeline.items().map((i) => [i.stage, i.kb]), [['ingest', 'other']]);
+  await s.pipeline.whenIdle();
+  assert.deepEqual(s.pipeline.items().map((i) => [i.stage, i.kb]), [['done', 'other']]);
   assert.equal((await s.call('POST', `/api/admin/pipeline/proposals/${first.id}/reject`, { token })).status, 404, '處理過的提案不能再處理');
 });
 
@@ -109,7 +113,7 @@ test('pipeline：模型答非所問算這份文件失敗，可以重試；模型
   s.model.reply = () => '{"choice":"kb:fw-boot","reason":"r"}';
   s.pipeline.resume();
   await s.pipeline.whenIdle();
-  assert.deepEqual(stageOf(s), { 'a.md': 'ingest' });
+  assert.deepEqual(stageOf(s), { 'a.md': 'done' });
   assert.equal(s.pipeline.status().blocked, null);
 });
 
@@ -129,15 +133,15 @@ test('pipeline：沒有模型時停在分類並說明；重啟後從停下的地
   await s.models.save({ name: '模型', baseUrl: 'http://llm/v1', model: 'm' });
   s.model.reply = () => '{"choice":"kb:fw-boot","reason":"r"}';
   const fakeFetch = (async () => new Response(JSON.stringify({ choices: [{ message: { content: s.model.reply('') } }] }))) as unknown as typeof fetch;
-  const again = new Pipeline({ store: s.store, sources: s.sources, catalog: s.catalog, converter: new Converter(s.store, loadConfig()), llm: new Llm(s.models, fakeFetch), departments: () => [] });
+  const again = new Pipeline({ store: s.store, sources: s.sources, catalog: s.catalog, converter: new Converter(s.store, loadConfig()), llm: new Llm(s.models, fakeFetch), ingester: { ingest: async () => ({ created: [], updated: [], summary: '', checkNotes: [], tests: 0, unchanged: true }) } as unknown as Ingester, departments: () => [] });
   again.kick();
   await again.whenIdle();
-  assert.deepEqual(again.items().map((i) => [i.stage, i.kb, i.revision]), [['ingest', 'fw-boot', 1]]);
+  assert.deepEqual(again.items().map((i) => [i.stage, i.kb, i.revision]), [['done', 'fw-boot', 1]]);
 
   writeFileSync(join(dir, 'a.md'), '第二版');
   await scan();
   s.model.reply = () => { throw new Error('不應該再問模型'); };
   again.kick();
   await again.whenIdle();
-  assert.deepEqual(again.items().map((i) => [i.stage, i.kb, i.revision]), [['ingest', 'fw-boot', 2]]);
+  assert.deepEqual(again.items().map((i) => [i.stage, i.kb, i.revision]), [['done', 'fw-boot', 2]]);
 });
