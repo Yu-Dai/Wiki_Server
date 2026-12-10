@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Accounts } from '../src/accounts.ts';
+import { Answerer } from '../src/answer.ts';
 import { createApp } from '../src/app.ts';
 import { Catalog } from '../src/catalog.ts';
+import { Chats } from '../src/chats.ts';
 import { llmWikiEntry, loadConfig } from '../src/config.ts';
 import { Library } from '../src/library.ts';
 import { Converter } from '../src/convert.ts';
@@ -32,6 +34,8 @@ export type FakeModel = {
   author: (prompt: string) => string;
   /** 當檢查者時的回答；預設是沒有問題 */
   checker: (prompt: string) => string;
+  /** 回答問題時的回答；預設是查不到 */
+  answerer: (prompt: string) => string;
   prompts: string[];
 };
 
@@ -51,19 +55,21 @@ export async function makeServer() {
     reply: () => '{}',
     author: (prompt) => { pageNo += 1; return `${pageBlock(`notes/page-${pageNo}`, /來源：(raw\/\S+?)（/.exec(prompt)![1]!)}\n=== SUMMARY: 新增了測試頁 ${pageNo} ===`; },
     checker: () => '=== OK ===',
+    answerer: () => '=== ANSWER ===\n知識庫裡查不到。',
     prompts: [],
   };
   const fakeFetch = (async (_url: string, init: RequestInit) => {
     const messages = (JSON.parse(init.body as string) as { messages: { role: string; content: string }[] }).messages;
     const prompt = messages.at(-1)!.content;
     model.prompts.push(prompt);
-    return new Response(JSON.stringify({ choices: [{ message: { content: (messages[0]!.content.startsWith('你是作者') ? model.author : messages[0]!.content.startsWith('你是檢查者') ? model.checker : model.reply)(prompt) } }] }), { status: 200 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: (messages[0]!.content.startsWith('你是作者') ? model.author : messages[0]!.content.startsWith('你是檢查者') ? model.checker : messages[0]!.content.startsWith('你是知識庫助理') ? model.answerer : model.reply)(prompt) } }] }), { status: 200 });
   }) as unknown as typeof fetch;
   const models = new Models(store, fakeFetch);
   const config = loadConfig();
   const llm = new Llm(models, fakeFetch, async () => undefined);
   const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm, ingester: new Ingester(catalog.wiki, llm), departments: () => accounts.departments() });
-  const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: WEB_DIR });
+  const chats = new Chats(store, await Answerer.open(LLM_WIKI_DIR, llm, (kb, raw) => pipeline.originalOf(kb, raw)?.name ?? null));
+  const app = createApp({ accounts, catalog, library: new Library(store), chats, models, sources, pipeline, webDir: WEB_DIR });
   const { initKb } = (await import(pathToFileURL(llmWikiEntry(LLM_WIKI_DIR)).href)) as { initKb: InitKb };
 
   /** 用 llm-wiki 的 kb init 在 kbs/ 底下建一個真的知識庫。 */
@@ -94,5 +100,5 @@ export async function makeServer() {
     return login.json.token as string;
   };
 
-  return { dataDir, store, accounts, catalog, sources, models, model, pipeline, app, addKb, call, signUp };
+  return { dataDir, store, accounts, catalog, sources, models, model, pipeline, chats, app, addKb, call, signUp };
 }

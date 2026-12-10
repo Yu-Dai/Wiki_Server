@@ -2,8 +2,10 @@
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { Accounts } from './accounts.ts';
+import { Answerer } from './answer.ts';
 import { createApp } from './app.ts';
 import { Catalog } from './catalog.ts';
+import { Chats } from './chats.ts';
 import { loadConfig } from './config.ts';
 import { Library } from './library.ts';
 import { Converter } from './convert.ts';
@@ -29,7 +31,8 @@ const models = new Models(store);
 const llm = new Llm(models);
 const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm, ingester: new Ingester(catalog.wiki, llm), departments: () => accounts.departments() });
 sources.onScanDone = () => pipeline.kick();
-const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: config.webDir });
+const chats = new Chats(store, await Answerer.open(config.llmWikiDir, llm, (kb, raw) => pipeline.originalOf(kb, raw)?.name ?? null));
+const app = createApp({ accounts, catalog, library: new Library(store), chats, models, sources, pipeline, webDir: config.webDir });
 await sources.start();
 pipeline.kick();
 

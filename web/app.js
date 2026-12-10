@@ -1,4 +1,4 @@
-/* 前端：登入、探索、我的知識庫、管理（帳號、知識庫可見範圍、資料來源、掃描進度、模型端點）已接上後端 API。對話尚未製作。 */
+/* 前端：登入、探索、我的知識庫、對話、管理（帳號、知識庫可見範圍、資料來源、掃描進度、模型端點）已接上後端 API。 */
 (() => {
   const main = document.getElementById('main');
   const layer = document.getElementById('layer');
@@ -7,6 +7,7 @@
     me: null, status: null, authMode: 'login', authError: '', authNote: '',
     view: 'market', dept: 'all', q: '', adminTab: 'pipeline', sheet: null,
     kbs: [], mine: [], users: [], adminKbs: [], problems: [], sources: [], runs: [], models: [], modelTests: {}, pipeline: null,
+    chats: [], chat: null, draft: '',
   };
 
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -46,8 +47,8 @@
   }
   async function loadStatus() { state.status = await api('GET', '/api/status'); if (state.status.needsFirstAdmin) state.authMode = 'register'; }
   async function loadData() {
-    const [kbs, lib] = await Promise.all([api('GET', '/api/kbs'), api('GET', '/api/library')]);
-    state.kbs = kbs.kbs; state.mine = lib.items;
+    const [kbs, lib, chats] = await Promise.all([api('GET', '/api/kbs'), api('GET', '/api/library'), api('GET', '/api/chats')]);
+    state.kbs = kbs.kbs; state.mine = lib.items; state.chats = chats.chats; state.chat = null; state.draft = '';
     if (state.me.role === 'admin') await loadAdmin();
   }
   async function loadAdmin() {
@@ -127,18 +128,90 @@
       }
       state.me = (await api('POST', '/api/login', { account: f.account, password: f.password })).user;
       await loadData();
-      state.view = state.mine.length ? 'mine' : 'market';
+      state.view = state.mine.length ? 'chat' : 'market';
     } catch (e) { state.authError = e.message; }
     render();
   }
 
-  /* ---------- 對話（尚未製作） ---------- */
+  /* ---------- 對話 ---------- */
+  const CHAT_REFRESH_MS = 1000;
+  const isWorking = () => state.chat?.messages.at(-1)?.status === 'working';
+  const fileUrl = (f) => `/api/files/${encodeURIComponent(f.kb)}/${f.raw.split('/').map(encodeURIComponent).join('/')}`;
+  /** 回答的文字：跳脫後只認程式碼區塊、行內程式碼、粗體、標題，以及頁面引用（換成編號）。 */
+  function answerHtml(m) {
+    const cite = (all, kb, page) => { const n = (m.refs ?? []).findIndex((r) => r.kb === kb && r.page === page); return n < 0 ? '' : `<sup class="cite-n">${n + 1}</sup>`; };
+    const inline = (t) => t.replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/^#{1,6} +(.+)\n*/gm, '<b class="h">$1</b>').replace(/\[\[([^:\]\n]+):([^\]\n]+)\]\]/g, cite);
+    return esc(m.text).split(/```[^\n]*\n([\s\S]*?)```/g).map((part, i) => (i % 2 ? `<pre class="code">${part.replace(/\n$/, '')}</pre>` : inline(part.replace(/\n{3,}/g, '\n\n').replace(i ? /^\n+|\n+$/g : /\n+$/g, '')))).join('');
+  }
+  function message(m) {
+    if (m.role === 'user') return `<div class="msg user">${esc(m.text)}</div>`;
+    if (m.status === 'working') return `<div class="msg ai"><div class="thinking"><i></i>${esc(m.steps.at(-1) ?? '正在查詢知識庫')}</div></div>`;
+    if (m.status === 'failed') return `<div class="msg ai"><div class="form-error" role="alert">${esc(m.text)}</div></div>`;
+    const pages = (m.refs ?? []).map((r, i) => `<button class="page-chip" data-act="kb" data-arg="${esc(r.kb)}">${kbOf(r.kb) ? appIcon(kbOf(r.kb)) : ''}<span class="cite-n">${i + 1}</span>${esc(r.title)}</button>`).join('');
+    const files = (m.files ?? []).map((f) => `<div class="file glass"><span class="file-ic">${ic('file')}</span>
+      <div><b>${esc(f.name)}</b><span>${esc(kbOf(f.kb)?.title ?? f.kb)}</span></div>
+      <a class="btn small" href="${esc(fileUrl(f))}" download="${esc(f.name)}">${ic('down')}下載原檔</a></div>`).join('');
+    return `<div class="msg ai">${answerHtml(m)}${pages || files ? `<div class="cites">
+      ${pages ? `<h4>依據的知識頁</h4><div class="cite-row">${pages}</div>` : ''}
+      ${files ? `<h4>原始文件</h4><div class="cite-row">${files}</div>` : ''}</div>` : ''}</div>`;
+  }
+  const messagesHtml = () => state.chat.messages.map(message).join('');
+  function composer() {
+    const on = flatMine().filter((e) => e.on).map((e) => kbOf(e.id)).filter(Boolean);
+    return `<div class="composer glass">
+      <textarea id="ask" rows="2" placeholder="問任何問題，我會到你啟用的知識庫裡找答案" aria-label="輸入問題">${esc(state.draft)}</textarea>
+      <div class="composer-foot"><button class="scope" data-act="go" data-arg="mine"><span class="stack">${on.slice(0, 5).map((k) => appIcon(k)).join('')}</span>${on.length ? `會查詢 ${on.length} 個知識庫` : '還沒有啟用任何知識庫，先去加入'}</button>
+        <button class="send" id="send" data-act="send" aria-label="送出問題" ${isWorking() ? 'disabled' : ''}>${ic('up')}</button></div></div>`;
+  }
+  function sessionList() {
+    return state.chats.map((c) => `<div class="sess" aria-current="${c.id === state.chat?.id}">
+      <button class="sess-open" data-act="session" data-arg="${c.id}"><b>${esc(c.title)}</b><span>${when(c.updatedAt)}</span></button>
+      <button class="sess-del" data-act="del-session" data-arg="${c.id}" aria-label="刪除對話：${esc(c.title)}">${ic('trash')}</button></div>`).join('')
+      || '<p class="hint">還沒有對話紀錄。</p>';
+  }
+  function sheetSessions() {
+    return `<div class="sheet glass" role="dialog" aria-modal="true" aria-label="對話紀錄">
+      <button class="sheet-x" data-act="close" aria-label="關閉">${ic('x')}</button>
+      <h2 style="font-size:23px;font-weight:600;margin-bottom:14px">對話紀錄</h2>${sessionList()}</div>`;
+  }
   function viewChat() {
-    const n = enabledCount();
-    return `<div class="view"><div class="empty glass" style="margin-top:8vh"><h1 style="font-size:28px;font-weight:600;color:var(--ink)">對話功能還在製作</h1>
-      <p style="margin-top:10px">問答會在下一個階段接上。現在可以先到「探索」挑知識庫，在「我的知識庫」整理成群組。</p>
-      <p style="margin-top:6px">你目前啟用了 ${n} 個知識庫。</p>
-      <div class="acts" style="justify-content:center"><button class="btn primary" data-act="go" data-arg="market">去探索知識庫</button></div></div></div>`;
+    const body = state.chat
+      ? `<div class="msgs" id="msgs">${messagesHtml()}</div>${composer()}`
+      : `<div class="talk-empty"><h1>想查什麼？</h1>${composer()}</div>`;
+    return `<div class="chat"><aside class="sessions glass" aria-label="對話紀錄">
+      <button class="btn" data-act="new-session">${ic('plus')}新對話</button>${sessionList()}</aside>
+      <section class="talk"><div class="chat-bar"><button class="btn small" data-act="sessions">${ic('chat')}對話紀錄</button>
+        <button class="btn small" data-act="new-session">${ic('plus')}新對話</button></div>${body}</section></div>`;
+  }
+  /** 回答還在進行時，每隔一小段時間重讀這段對話；只更新訊息區，不動使用者正在打的字。 */
+  let chatTimer;
+  function watchChat() {
+    clearTimeout(chatTimer);
+    if (!isWorking()) return;
+    const id = state.chat.id;
+    chatTimer = setTimeout(async () => {
+      const got = await run(() => api('GET', `/api/chats/${id}`));
+      if (!state.me || state.chat?.id !== id) return;
+      if (got) state.chat = got.chat;
+      if (!isWorking()) state.chats = (await run(() => api('GET', '/api/chats')))?.chats ?? state.chats;
+      const box = document.getElementById('msgs');
+      if (state.view === 'chat' && box) {
+        if (isWorking()) box.innerHTML = messagesHtml(); else render();
+        window.scrollTo(0, document.body.scrollHeight);
+      }
+      watchChat();
+    }, CHAT_REFRESH_MS);
+  }
+  async function send() {
+    const question = state.draft.trim();
+    if (!question || isWorking()) return false;
+    const sent = await run(() => api('POST', '/api/chats/ask', state.chat ? { chat: state.chat.id, question } : { question }));
+    if (!sent) return false;
+    const isNew = !state.chat;
+    state.chat = sent.chat; state.draft = '';
+    if (isNew) state.chats.unshift({ id: sent.chat.id, title: sent.chat.title, updatedAt: sent.chat.updatedAt });
+    watchChat();
+    return true;
   }
 
   /* ---------- 探索 ---------- */
@@ -427,7 +500,7 @@
   function renderLayer() {
     const s = state.sheet;
     if (!s) { layer.innerHTML = ''; return; }
-    const html = { kb: () => sheetKb(s), group: () => sheetGroup(s.group), access: () => sheetAccess(s), source: () => sheetSource(s), model: () => sheetModel(s), docs: () => sheetDocs(s), proposal: () => sheetProposal(s) }[s.type]();
+    const html = { kb: () => sheetKb(s), group: () => sheetGroup(s.group), access: () => sheetAccess(s), source: () => sheetSource(s), model: () => sheetModel(s), docs: () => sheetDocs(s), proposal: () => sheetProposal(s), sessions: sheetSessions }[s.type]();
     layer.innerHTML = `<div class="overlay" data-overlay>${html}</div>`;
   }
 
@@ -442,6 +515,7 @@
     nav.querySelector(`[data-go="${state.view}"]`)?.setAttribute('aria-current', 'page');
     main.innerHTML = { chat: viewChat, market: viewMarket, mine: viewMine, admin: viewAdmin }[state.view]();
     renderLayer();
+    if (state.view === 'chat' && state.chat) window.scrollTo(0, document.body.scrollHeight);
   }
   let toastTimer;
   function toast(text) {
@@ -470,6 +544,19 @@
     remove: async (id) => { takeOut(id); state.sheet = null; await saveMine(); toast(`已移除「${kbOf(id).title}」`); },
     ungroup: async (id) => { const e = takeOut(id); state.mine.push({ type: 'kb', id, on: e.on }); state.sheet = null; await saveMine(); },
     dissolve: async () => { const g = state.sheet.group; state.mine.splice(state.mine.indexOf(g), 1, ...g.items.map((e) => ({ type: 'kb', ...e }))); state.sheet = null; await saveMine(); },
+    session: async (id) => {
+      const got = await run(() => api('GET', `/api/chats/${id}`));
+      if (got) { state.chat = got.chat; state.sheet = null; watchChat(); }
+    },
+    sessions: () => { state.sheet = { type: 'sessions' }; },
+    'new-session': () => { state.chat = null; state.sheet = null; },
+    'del-session': async (id) => {
+      if (!(await run(() => api('DELETE', `/api/chats/${id}`)))) return;
+      state.chats = state.chats.filter((c) => c.id !== id);
+      if (state.chat?.id === id) state.chat = null;
+      toast('已刪除對話');
+    },
+    send: async () => { if (!(await send())) return false; },
     'admin-tab': (t) => { state.adminTab = t; },
     review: async (arg) => {
       const [account, decision] = arg.split(':');
@@ -593,6 +680,7 @@
     render();
   });
   document.addEventListener('input', (ev) => {
+    if (ev.target.id === 'ask') state.draft = ev.target.value;
     if (ev.target.id === 'q') { state.q = ev.target.value; document.getElementById('market-body').innerHTML = marketBody(); }
   });
   document.addEventListener('focusout', async (ev) => {
@@ -604,6 +692,8 @@
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && state.sheet) { acts.close(); render(); }
     if (ev.key === 'Enter' && ev.target.id === 'group-name') ev.target.blur();
+    // 輸入框：Enter 送出，Shift+Enter 換行；選字中的 Enter 不算
+    if (ev.key === 'Enter' && ev.target.id === 'ask' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); document.getElementById('send').click(); }
   });
 
   /* 拖曳：知識庫拖到知識庫上建立群組，拖到群組上加入，從群組視窗拖到外面移出 */
@@ -656,7 +746,7 @@
     try {
       await loadStatus();
       try { state.me = (await api('GET', '/api/me')).user; } catch (e) { if (e.status !== 401) throw e; }
-      if (state.me) { await loadData(); state.view = state.mine.length ? 'mine' : 'market'; }
+      if (state.me) { await loadData(); state.view = state.mine.length ? 'chat' : 'market'; }
       render();
     } catch (e) {
       main.innerHTML = `<div class="auth"><div class="auth-card glass"><h1>連不上伺服器</h1><p>${esc(e.message)}</p><p style="margin-top:10px">確認後端已經啟動，再重新整理這一頁。</p></div></div>`;
