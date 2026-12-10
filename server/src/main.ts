@@ -7,6 +7,7 @@ import { Catalog } from './catalog.ts';
 import { loadConfig } from './config.ts';
 import { Library } from './library.ts';
 import { Converter } from './convert.ts';
+import { Ingester } from './ingest.ts';
 import { Llm } from './llm.ts';
 import { Models } from './models.ts';
 import { Pipeline } from './pipeline.ts';
@@ -25,7 +26,8 @@ process.env.GIT_COMMITTER_EMAIL ??= process.env.GIT_AUTHOR_EMAIL;
 
 const sources = new Sources(store);
 const models = new Models(store);
-const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm: new Llm(models), departments: () => accounts.departments() });
+const llm = new Llm(models);
+const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm, ingester: new Ingester(catalog.wiki, llm), departments: () => accounts.departments() });
 sources.onScanDone = () => pipeline.kick();
 const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: config.webDir });
 await sources.start();

@@ -223,7 +223,7 @@
     const parts = [`找到 ${c.found} 份`, c.added && `新增 ${c.added}`, c.changed && `有變動 ${c.changed}`, c.removed && `來源已刪除 ${c.removed}`, c.failed && `沒取回 ${c.failed}`].filter(Boolean);
     return parts.join('，');
   }
-  const STAGE_NAME = { convert: '轉檔', classify: '分類', approval: '等待批准', ingest: '等待寫入', done: '完成', failed: '沒有成功', skipped: '沒有收' };
+  const STAGE_NAME = { convert: '轉檔', classify: '分類', approval: '等待批准', ingest: '寫入知識庫', done: '完成', failed: '沒有成功', skipped: '沒有收' };
   function proposalCard(p) {
     return `<div class="card prop"><span class="app-icon" aria-hidden="true"><svg><use href="#g-pulse"/></svg></span><div>
       <span class="tag warn">建議建立新的知識庫</span><h3 style="margin-top:8px">${esc(p.title)}</h3>
@@ -261,7 +261,7 @@
     }).join('');
     return `<section class="panel glass"><h2>文件現在在哪一步</h2><div class="stages seven">${stages}</div>
       ${working ? `<div class="working">${working}</div>` : ''}
-      <p class="hint">把文件寫進知識庫的步驟還在製作，分好類的文件目前會停在「等待寫入」。</p></section>
+      <p class="hint">同一個知識庫一次寫入一份文件，寫完會再對照原文檢查一次，所以這一步最花時間。</p></section>
       <section class="panel glass"><h2 style="justify-content:space-between"><span>需要你處理 ${need ? `<span class="count">${need}</span>` : ''}</span>
       ${pl.failed.length > 1 ? '<button class="btn small" data-act="pipeline-retry" data-arg="">全部重試</button>' : ''}</h2>
       ${need ? `<div class="need">${blocked}${pl.proposals.map(proposalCard).join('')}${failed}</div>` : '<p class="hint">目前沒有需要你處理的項目。</p>'}</section>
@@ -308,7 +308,9 @@
   const closeX = `<button class="sheet-x" data-act="close" aria-label="關閉">${ic('x')}</button>`;
   function sheetKb(s) {
     const kb = kbOf(s.id), mine = entryOf(s.id), g = groupOf(s.id);
+    const delta = (u) => `<div class="delta">${u.created.length ? `<span class="tag ok">新增 ${u.created.length} 頁</span>` : ''}${u.updated.length ? `<span class="tag">修改 ${u.updated.length} 頁</span>` : ''}</div>`;
     const hist = s.history === null ? '<p class="hint">正在讀取更新紀錄。</p>'
+      : s.updates.length ? `<ul class="hist">${s.updates.map((u) => `<li><time>${esc(day(u.at))}</time><p>${esc(u.summary)}<small class="mono">${esc(u.source)}</small></p>${delta(u)}</li>`).join('')}</ul>`
       : s.history.length ? `<ul class="hist">${s.history.map((h) => `<li><time>${esc(day(h.at))}</time><p>${esc(h.text)}</p></li>`).join('')}</ul>`
         : '<p class="hint">還沒有更新紀錄。</p>';
     const mineRows = mine ? `<div class="row-sw"><div><b>在對話中查詢</b><div class="faint" style="font-size:13px">關閉後仍留在我的知識庫，只是不會被查詢。</div></div>
@@ -458,9 +460,9 @@
     logout: async () => { await run(() => api('POST', '/api/logout', {})); state.me = null; state.sheet = null; await run(loadStatus); },
     dept: (d) => { state.dept = d; },
     kb: (id) => {
-      const sheet = { type: 'kb', id, history: null, back: state.sheet?.type === 'group' ? state.sheet : null };
+      const sheet = { type: 'kb', id, history: null, updates: [], back: state.sheet?.type === 'group' ? state.sheet : null };
       state.sheet = sheet;
-      run(async () => { sheet.history = (await api('GET', `/api/kbs/${encodeURIComponent(id)}`)).kb.history; if (state.sheet === sheet) renderLayer(); });
+      run(async () => { const kb = (await api('GET', `/api/kbs/${encodeURIComponent(id)}`)).kb; sheet.updates = kb.updates; sheet.history = kb.history; if (state.sheet === sheet) renderLayer(); });
     },
     group: (i) => { state.sheet = { type: 'group', group: state.mine[+i] }; },
     close: () => { const back = state.sheet?.back; state.sheet = back && state.mine.includes(back.group) ? back : null; },

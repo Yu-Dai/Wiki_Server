@@ -8,6 +8,7 @@ import { Catalog } from '../src/catalog.ts';
 import { llmWikiEntry, loadConfig } from '../src/config.ts';
 import { Library } from '../src/library.ts';
 import { Converter } from '../src/convert.ts';
+import { Ingester } from '../src/ingest.ts';
 import { Llm } from '../src/llm.ts';
 import { Models } from '../src/models.ts';
 import { Pipeline } from '../src/pipeline.ts';
@@ -24,7 +25,20 @@ export const PASSWORD = 'correct-horse-9';
 type InitKb = (dir: string, fields: Record<string, string>) => { code: number; text: string };
 
 /** 假的模型端點：reply 收到提示文字，回傳模型要回答的文字；丟出錯誤代表端點連不上。 */
-export type FakeModel = { reply: (prompt: string) => string; prompts: string[] };
+export type FakeModel = {
+  /** 分類等一般提問的回答 */
+  reply: (prompt: string) => string;
+  /** 當作者時的回答；預設為每份來源寫一頁合格的頁面 */
+  author: (prompt: string) => string;
+  /** 當檢查者時的回答；預設是沒有問題 */
+  checker: (prompt: string) => string;
+  prompts: string[];
+};
+
+/** 一頁通過 llm-wiki 檢查的頁面。 */
+export const pageBlock = (id: string, source: string, body = '內容。') => [
+  `=== FILE: wiki/${id}.md ===`, '---', `title: ${id}`, 'type: summary', 'summary: 測試用的頁面', 'keywords: [測試]', 'aliases: []', 'sources:', `  - ${source}:L1-L1`, '---', '', '## 內容', '', body, '', '## 相關頁面', '', '（沒有）', '', '## 來源', '', `- ${source}:L1-L1`, '=== END ===',
+].join('\n');
 
 export async function makeServer() {
   const dataDir = mkdtempSync(join(tmpdir(), 'wiki-server-'));
@@ -32,15 +46,23 @@ export async function makeServer() {
   const accounts = new Accounts(store);
   const catalog = await Catalog.open(store, LLM_WIKI_DIR);
   const sources = new Sources(store);
-  const model: FakeModel = { reply: () => '{}', prompts: [] };
+  let pageNo = 0;
+  const model: FakeModel = {
+    reply: () => '{}',
+    author: (prompt) => { pageNo += 1; return `${pageBlock(`notes/page-${pageNo}`, /來源：(raw\/\S+?)（/.exec(prompt)![1]!)}\n=== SUMMARY: 新增了測試頁 ${pageNo} ===`; },
+    checker: () => '=== OK ===',
+    prompts: [],
+  };
   const fakeFetch = (async (_url: string, init: RequestInit) => {
-    const prompt = (JSON.parse(init.body as string) as { messages: { content: string }[] }).messages.at(-1)!.content;
+    const messages = (JSON.parse(init.body as string) as { messages: { role: string; content: string }[] }).messages;
+    const prompt = messages.at(-1)!.content;
     model.prompts.push(prompt);
-    return new Response(JSON.stringify({ choices: [{ message: { content: model.reply(prompt) } }] }), { status: 200 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: (messages[0]!.content.startsWith('你是作者') ? model.author : messages[0]!.content.startsWith('你是檢查者') ? model.checker : model.reply)(prompt) } }] }), { status: 200 });
   }) as unknown as typeof fetch;
   const models = new Models(store, fakeFetch);
   const config = loadConfig();
-  const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm: new Llm(models, fakeFetch, async () => undefined), departments: () => accounts.departments() });
+  const llm = new Llm(models, fakeFetch, async () => undefined);
+  const pipeline = new Pipeline({ store, sources, catalog, converter: new Converter(store, config), llm, ingester: new Ingester(catalog.wiki, llm), departments: () => accounts.departments() });
   const app = createApp({ accounts, catalog, library: new Library(store), models, sources, pipeline, webDir: WEB_DIR });
   const { initKb } = (await import(pathToFileURL(llmWikiEntry(LLM_WIKI_DIR)).href)) as { initKb: InitKb };
 

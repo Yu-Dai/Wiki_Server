@@ -1,22 +1,30 @@
 // pipeline：把取回的文件一步一步整理進知識庫。程式負責排隊、記錄、重試；模型只負責判斷。
 //
-// 每份文件依序經過：convert（轉檔）→ classify（分類）→ ingest（等待寫入知識庫）。
+// 每份文件依序經過：convert（轉檔）→ classify（分類）→ ingest（寫入知識庫）→ done。
 // 分類時模型認為沒有合適的知識庫，就提出「新知識庫提案」，文件停在 approval 等管理員決定。
 // 每一步做完都寫回 pipeline.json，後端被關掉再啟動會從停下的地方繼續。
-// 寫入知識庫（ingest 之後）還沒做，文件目前會停在 ingest。
+// 寫入知識庫時，同一個知識庫一次只處理一份（llm-wiki 的規定，後處理的要看得到先處理的頁面），不同知識庫可以同時進行。
 //
 // 這個檔案的內容平常放在記憶體裡、每次變動都整份寫回磁碟；不要在後端執行時手動改 pipeline.json。
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
+import { extname } from 'node:path';
 import type { Catalog, KbSummary } from './catalog.ts';
+import { CatalogError } from './catalog.ts';
 import { ConvertError } from './convert.ts';
 import type { ConvertMode, Converter } from './convert.ts';
+import { IngestError, rawPathFor } from './ingest.ts';
+import type { Ingester } from './ingest.ts';
 import { LlmError, extractJson } from './llm.ts';
 import type { Llm } from './llm.ts';
 import type { Sources } from './sources.ts';
 import type { JsonStore } from './store.ts';
 
 const PIPELINE_FILE = 'pipeline.json';
+const UPDATES_FILE = 'kb-updates.json';
+const UPDATES_KEPT = 200;
+/** 程式碼排在文件後面處理：先有概觀與規格的頁面，程式碼的內容才有地方併進去 */
+const CODE_EXTENSIONS = new Set(['.c', '.h', '.cpp', '.hpp', '.cc', '.py', '.js', '.ts', '.java', '.cs', '.go', '.rs', '.s', '.asm', '.v', '.sv', '.vhd']);
 const ID_BYTES = 4;
 const CONVERT_CONCURRENCY = 2;
 const CLASSIFY_TEXT_BYTES = 12_000;
@@ -42,7 +50,7 @@ export type Item = {
   mode: ConvertMode;
   stage: Stage;
   /** 失敗時是在哪一步，重試就從那一步開始 */
-  failedAt?: 'convert' | 'classify';
+  failedAt?: 'convert' | 'classify' | 'ingest';
   /** 失敗或略過的原因 */
   error?: string;
   /** 轉好的文字檔（相對位置） */
@@ -55,8 +63,16 @@ export type Item = {
   proposalId?: string;
   /** 模型分類的理由 */
   reason?: string;
+  /** 寫進知識庫後，在知識庫裡的位置（raw/…） */
+  raw?: string;
+  pages?: { created: string[]; updated: string[] };
+  /** 檢查者修正了什麼，或檢查沒做完的說明 */
+  checkNotes?: string[];
   updatedAt: string;
 };
+/** 知識庫的一筆更新紀錄，給使用者看 */
+export type KbUpdate = { at: string; source: string; summary: string; created: string[]; updated: string[] };
+type UpdatesFile = { updates: Record<string, KbUpdate[]> };
 export type ProposalFields = { name: string; title: string; description: string; department: string; category: string; confidentiality: string };
 export type Proposal = ProposalFields & { id: string; reason: string; state: 'pending' | 'approved' | 'reassigned' | 'rejected'; createdAt: string };
 type PipelineFile = { items: Record<string, Item>; proposals: Proposal[] };
@@ -79,7 +95,7 @@ export class PipelineError extends Error {
   }
 }
 
-type Deps = { store: JsonStore; sources: Sources; catalog: Catalog; converter: Converter; llm: Llm; departments: () => string[]; now?: () => Date };
+type Deps = { store: JsonStore; sources: Sources; catalog: Catalog; converter: Converter; llm: Llm; ingester: Ingester; departments: () => string[]; now?: () => Date };
 
 function readHead(abs: string, bytes: number): string {
   const buffer = Buffer.alloc(bytes);
@@ -97,7 +113,7 @@ export class Pipeline {
   private readonly deps: Deps;
   private readonly data: PipelineFile;
   private readonly inProgress = new Set<string>();
-  private readonly pools = new Map<'convert' | 'classify', Promise<void>>();
+  private readonly pools = new Map<string, Promise<void>>();
   private blocked: string | null = null;
   /** 提案清單每變動一次加一；分類途中發現清單變了，要用新的清單重新問一次 */
   private proposalsVersion = 0;
@@ -156,6 +172,54 @@ export class Pipeline {
     if (!model) { this.blocked = NO_MODEL; return; }
     if (this.blocked === NO_MODEL) this.blocked = null;
     this.startPool('classify', model.concurrency, (item) => this.classifyOne(item));
+    this.startIngest(model.concurrency);
+  }
+
+  /** 每個有文件等著寫入的知識庫開一條依序處理的佇列，同時進行的知識庫數不超過端點的上限。 */
+  private startIngest(limit: number): void {
+    const waiting = [...new Set(Object.values(this.data.items).filter((i) => i.stage === 'ingest' && !this.inProgress.has(i.id)).map((i) => i.kb!))].sort();
+    for (const kb of waiting) {
+      const running = [...this.pools.keys()].filter((k) => k.startsWith('ingest:')).length;
+      if (running >= limit) return;
+      if (!this.pools.has(`ingest:${kb}`)) this.pools.set(`ingest:${kb}`, this.ingestKb(kb));
+    }
+  }
+
+  private async ingestKb(kb: string): Promise<void> {
+    const order = (i: Item) => `${CODE_EXTENSIONS.has(extname(i.key).toLowerCase()) ? 1 : 0}${i.key}`;
+    const next = () => Object.values(this.data.items).filter((i) => i.stage === 'ingest' && i.kb === kb).sort((a, b) => (order(a) < order(b) ? -1 : 1))[0];
+    let stopped = false;
+    for (let item = next(); item && !stopped; item = next()) {
+      this.inProgress.add(item.id);
+      try { await this.ingestOne(item); } catch (error) {
+        if (error instanceof LlmError) {
+          this.blocked = `${error.message} 文件留在原地沒有被標成失敗，排除問題後按「繼續」。`;
+          stopped = true;
+        } else {
+          if (!(error instanceof IngestError) && !(error instanceof CatalogError)) console.error(error);
+          this.set(item, { stage: 'failed', failedAt: 'ingest', error: (error as Error).message });
+        }
+      } finally { this.inProgress.delete(item.id); }
+    }
+    this.pools.delete(`ingest:${kb}`);
+    if (!stopped) this.kick();
+  }
+
+  private async ingestOne(item: Item): Promise<void> {
+    const root = this.deps.catalog.rootOf(item.kb!);
+    const raw = rawPathFor(item.sourceId, item.key, item.text !== item.original);
+    const outcome = await this.deps.ingester.ingest(root, { textAbs: this.deps.store.path(item.text!), assetsAbs: item.assets ? this.deps.store.path(item.assets) : null, raw });
+    this.set(item, { stage: 'done', raw, pages: { created: outcome.created, updated: outcome.updated }, checkNotes: outcome.checkNotes });
+    if (outcome.unchanged) return;
+    const entry: KbUpdate = { at: this.now(), source: item.key, summary: outcome.summary, created: outcome.created, updated: outcome.updated };
+    await this.deps.store.update<UpdatesFile, void>(UPDATES_FILE, { updates: {} }, (file) => ({
+      value: { updates: { ...file.updates, [item.kb!]: [entry, ...(file.updates[item.kb!] ?? [])].slice(0, UPDATES_KEPT) } }, result: undefined,
+    }));
+  }
+
+  /** 某個知識庫最近的更新紀錄，新的在前。 */
+  updatesOf(kb: string): KbUpdate[] {
+    return this.deps.store.read<UpdatesFile>(UPDATES_FILE, { updates: {} }).updates[kb] ?? [];
   }
 
   /** 等目前排著的工作都做完（測試與關機時用）。 */
@@ -186,8 +250,8 @@ export class Pipeline {
     };
     const pool = Promise.all(Array.from({ length: size }, worker)).then(() => undefined, (error) => { console.error(error); }).then(() => {
       this.pools.delete(stage);
-      // 轉檔做完的文件要接著分類；分類途中有新轉好的也要接上
-      if (!stop && (stage === 'convert' || next())) this.kick();
+      // 做完的文件要接著下一步；途中新進來的也要接上。沒有工作時 kick 不會再開任何東西
+      if (!stop) this.kick();
     });
     this.pools.set(stage, pool);
   }
