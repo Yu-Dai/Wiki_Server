@@ -50,6 +50,8 @@ export type Source = {
   /** 每隔幾分鐘自動掃描一次；0 代表只在按下「立即掃描」時掃描 */
   intervalMinutes: number;
   enabled: boolean;
+  /** 轉檔方式：fast 只用腳本；precise 另外請看圖模型描述圖片，比較慢 */
+  convertMode: 'fast' | 'precise';
   createdAt: string;
   lastScanAt: string | null;
 };
@@ -117,6 +119,8 @@ export class Sources {
   private readonly now: () => Date;
   private readonly active = new Map<string, { run: Run; done: Promise<void> }>();
   private timer: NodeJS.Timeout | undefined;
+  /** 每次掃描結束後呼叫；pipeline 用它得知有新的文件要整理 */
+  onScanDone: (() => void) | undefined;
 
   constructor(store: JsonStore, now: () => Date = () => new Date()) {
     this.store = store;
@@ -137,8 +141,16 @@ export class Sources {
     return this.store.read(SOURCES_FILE, NO_SOURCES).sources.map((source) => {
       const docs: Record<DocStatus, number> = { waiting: 0, failed: 0, removed: 0 };
       for (const doc of Object.values(this.store.read<DocsFile>(docsFile(source.id), { docs: {} }).docs)) docs[doc.status] += 1;
-      return { ...source, docs, running: this.active.has(source.id) };
+      return { ...source, convertMode: source.convertMode ?? 'fast', docs, running: this.active.has(source.id) };
     });
+  }
+
+  /** 所有來源與各自的文件紀錄。給 pipeline 比對有哪些文件要整理。 */
+  everything(): { source: Source; docs: Doc[] }[] {
+    return this.store.read(SOURCES_FILE, NO_SOURCES).sources.map((source) => ({
+      source: { ...source, convertMode: source.convertMode ?? 'fast' },
+      docs: Object.values(this.store.read<DocsFile>(docsFile(source.id), { docs: {} }).docs),
+    }));
   }
 
   /** 新增（不給 id）或修改。儲存前先確認伺服器真的讀得到這個位置。 */
@@ -153,17 +165,19 @@ export class Sources {
       throw new SourceError('field', `自動掃描的間隔要是 ${INTERVAL_MIN} 到 ${INTERVAL_MAX} 分鐘的整數，或填 0 代表只手動掃描。`);
     }
     const enabled = input.enabled === undefined ? true : input.enabled === true;
+    const convertMode = input.convertMode ?? 'fast';
+    if (convertMode !== 'fast' && convertMode !== 'precise') throw new SourceError('field', '轉檔方式只能是 fast 或 precise。');
     if (id !== undefined && this.active.has(id)) throw new SourceError('busy', '這個來源正在掃描，等它結束再修改。');
     try { await this.connectorOf({ type: 'folder', path, extensions }).check(); } catch (error) { throw new SourceError('field', (error as Error).message); }
     return this.store.update<SourcesFile, Source>(SOURCES_FILE, NO_SOURCES, (file) => {
       if (file.sources.some((s) => s.id !== id && s.name === name)) throw new SourceError('field', `已經有一個叫「${name}」的資料來源。`);
       if (id === undefined) {
-        const created: Source = { id: newId(), name, type: 'folder', path, extensions, intervalMinutes, enabled, createdAt: this.now().toISOString(), lastScanAt: null };
+        const created: Source = { id: newId(), name, type: 'folder', path, extensions, intervalMinutes, enabled, convertMode, createdAt: this.now().toISOString(), lastScanAt: null };
         return { value: { sources: [...file.sources, created] }, result: created };
       }
       const old = file.sources.find((s) => s.id === id);
       if (!old) throw new SourceError('missing', '沒有這個資料來源。');
-      const updated: Source = { ...old, name, path, extensions, intervalMinutes, enabled };
+      const updated: Source = { ...old, name, path, extensions, intervalMinutes, enabled, convertMode };
       return { value: { sources: file.sources.map((s) => (s.id === id ? updated : s)) }, result: updated };
     });
   }
@@ -218,6 +232,7 @@ export class Sources {
       })).catch((error) => console.error(error));
       this.active.delete(id);
       finish();
+      this.onScanDone?.();
     });
     return run;
   }

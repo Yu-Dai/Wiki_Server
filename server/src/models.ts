@@ -40,6 +40,8 @@ type Model = {
 };
 export type PublicModel = Omit<Model, 'apiKey'> & { hasKey: boolean };
 export type ModelTestResult = { ok: boolean; message: string; ms: number };
+/** 呼叫端點需要的東西；只在後端內部傳遞，不能回給前端 */
+export type ModelConnection = { id: string; name: string; url: string; model: string; headers: Record<string, string>; concurrency: number };
 type ModelsFile = { models: Model[] };
 
 const EMPTY: ModelsFile = { models: [] };
@@ -107,17 +109,25 @@ export class Models {
     });
   }
 
-  /** 送一個最小的請求，確認網址、金鑰、模型名稱都對。 */
-  async test(id: string): Promise<ModelTestResult> {
-    const model = this.store.read(MODELS_FILE, EMPTY).models.find((m) => m.id === id);
-    if (!model) throw new ModelError('missing', '沒有這個模型端點。');
+  /** 取得呼叫端點用的連線資訊。不給 id 時用清單裡的第一個；一個都沒有時回傳 null。 */
+  connection(id?: string): ModelConnection | null {
+    const all = this.store.read(MODELS_FILE, EMPTY).models;
+    const model = id === undefined ? all[0] : all.find((m) => m.id === id);
+    if (!model) return null;
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (model.apiKey) headers[model.apiKeyHeader] = model.apiKeyHeader.toLowerCase() === 'authorization' ? `Bearer ${model.apiKey}` : model.apiKey;
+    return { id: model.id, name: model.name, url: `${model.baseUrl}/chat/completions`, model: model.model, headers, concurrency: model.concurrency };
+  }
+
+  /** 送一個最小的請求，確認網址、金鑰、模型名稱都對。 */
+  async test(id: string): Promise<ModelTestResult> {
+    const model = this.connection(id);
+    if (!model) throw new ModelError('missing', '沒有這個模型端點。');
     const started = Date.now();
     const done = (ok: boolean, message: string): ModelTestResult => ({ ok, message, ms: Date.now() - started });
     try {
-      const response = await this.fetchImpl(`${model.baseUrl}/chat/completions`, {
-        method: 'POST', headers, signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+      const response = await this.fetchImpl(model.url, {
+        method: 'POST', headers: model.headers, signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
         body: JSON.stringify({ model: model.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 }),
       });
       const body = await response.text();

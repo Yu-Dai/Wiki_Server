@@ -10,11 +10,11 @@
 
 ## 專案階段
 
-探索中。後端已經可以跑：帳號、知識庫目錄、我的知識庫與群組、模型端點設定、資料夾來源的定時掃描與取回原始檔；把文件整理進知識庫的 pipeline 與問答還沒做。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
+探索中。後端已經可以跑：帳號、知識庫目錄、我的知識庫與群組、模型端點設定、資料夾來源的定時掃描與取回原始檔、轉檔、用模型分類到知識庫；把文件寫進知識庫與問答還沒做。正式使用前，前後端都先跑在使用者自己的同一台 Windows 電腦上。還沒有其他系統依賴這個專案的介面。
 
 ## 當下方向
 
-依序進行，目前在第 2 步：帳號、知識庫目錄、模型端點設定、資料夾來源的掃描與取回都已完成，接下來是 pipeline（轉檔、分類、入庫）。
+依序進行，目前在第 2 步：帳號、知識庫目錄、模型端點設定、資料夾來源的掃描與取回、pipeline 的轉檔與分類（含新知識庫提案與批准）都已完成，接下來是把文件寫進知識庫（作者、檢查者）。
 
 1. 介面原型（已完成，使用者已確認方向）
 2. 後端骨架：帳號、Admin 設定、網路資料夾連接器、pipeline、進度頁
@@ -41,7 +41,7 @@
 ## 架構地圖
 
 啟動：`cd server && npm install && npm start`，瀏覽器開 `http://127.0.0.1:8770`。測試：`cd server && npm test`。
-設定用環境變數：`WIKI_DATA_DIR`（資料夾，預設 `data/`）、`WIKI_LLM_WIKI`（llm-wiki 的位置，預設同層的 `my_test/`）、`WIKI_HOST`、`WIKI_PORT`。
+設定用環境變數：`WIKI_DATA_DIR`（資料夾，預設 `data/`）、`WIKI_LLM_WIKI`（llm-wiki 的位置，預設同層的 `my_test/`）、`WIKI_TO_MARKDOWN`（to-markdown 技能的位置，預設同層的 `MySkill_Repo/to-markdown/`）、`WIKI_PYTHON`、`WIKI_HOST`、`WIKI_PORT`。
 
 | 位置 | 負責什麼 |
 | --- | --- |
@@ -52,6 +52,9 @@
 | `server/src/catalog.ts` | 掃描 `data/kbs/` 底下的 llm-wiki 知識庫，處理誰看得到（`kb-access.json`） |
 | `server/src/models.ts` | 模型端點設定與測試連線（`models.json`，金鑰只存後端） |
 | `server/src/sources.ts` | 資料來源設定、每份文件的狀態（`source-docs/<來源>.json`）、掃描紀錄（`runs.json`）、排程與續跑；原始檔依內容雜湊存在 `originals/` |
+| `server/src/pipeline.ts` | 每份文件的處理進度（`pipeline.json`）：轉檔 → 分類 → 等待批准 → 等待寫入；新知識庫提案與批准；失敗重試；模型連不上時整條停住 |
+| `server/src/convert.ts` | 轉檔：Office 與 PDF 呼叫 to-markdown，文字檔直接用；結果依內容雜湊存在 `converted/` |
+| `server/src/llm.ts` | 呼叫模型端點：同時請求數上限、暫時性錯誤重試、從回答取出 JSON |
 | `server/src/connectors/` | 連接器介面（`types.ts`）與資料夾連接器（`folder.ts`）。新的來源種類實作同一個介面 |
 | `server/src/library.ts` | 每個人的「我的知識庫」與群組（`library/<帳號>.json`） |
 | `web/` | 正式前端。登入、探索、我的知識庫、管理（處理進度、資料來源、模型、知識庫可見範圍、帳號）已接 API；對話還是佔位 |
@@ -91,6 +94,9 @@
 | D17 | 部署先用 pm2，同時備好 Dockerfile | Windows 上容器讀網路資料夾與公司憑證較麻煩 |
 | D18 | 主要在電腦上使用；手機只求版面不壞，不做觸控拖曳編群組 | 使用者確認 |
 | D19 | 後端的相依套件用 npm 安裝（`server/package.json`），不像 Deska 把打包好的套件檔放進版控 | 後端不用打包成安裝檔；打包檔裡的第三方程式碼會被 guardian 的靜態檢查誤判 |
+| D20 | 轉檔用快速或精準，由管理員在每個資料來源上選一次，預設快速 | to-markdown 規定轉檔前要問人；自動處理沒辦法每份都問。使用者已同意 |
+| D21 | 整理文件與分類先用模型清單裡的第一個端點 | 還沒有需要區分用途；之後要分工再加欄位 |
+| D22 | 模型連不上時整條分類停住、文件留在原地；模型答非所問才算那份文件失敗 | 端點故障不該讓幾百份文件都變成失敗、要人一份一份重試 |
 
 ## 非目標
 

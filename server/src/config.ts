@@ -13,6 +13,10 @@ export type Config = {
   dataDir: string;
   /** llm-wiki 倉庫（Yu-Dai/my_test）的位置 */
   llmWikiDir: string;
+  /** to-markdown 技能（Yu-Dai/MySkill_Repo 的 to-markdown 資料夾）的位置 */
+  toMarkdownDir: string;
+  /** 執行 to-markdown 用的 Python；to-markdown 自己帶有 runtime 時優先用它 */
+  python: string;
   /** 前端靜態檔 */
   webDir: string;
   host: string;
@@ -27,6 +31,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     dataDir: resolve(env.WIKI_DATA_DIR ?? join(REPO_ROOT, 'data')),
     llmWikiDir: resolve(env.WIKI_LLM_WIKI ?? join(REPO_ROOT, '..', 'my_test')),
+    toMarkdownDir: resolve(env.WIKI_TO_MARKDOWN ?? join(REPO_ROOT, '..', 'MySkill_Repo', 'to-markdown')),
+    python: env.WIKI_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3'),
     webDir: resolve(env.WIKI_WEB_DIR ?? join(REPO_ROOT, 'web')),
     host: env.WIKI_HOST ?? DEFAULT_HOST,
     port,
