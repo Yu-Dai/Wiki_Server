@@ -294,3 +294,18 @@ svg.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;str
 .doc small{display:block;font-size:12.5px;color:var(--ink-3)}
 @media (max-width:720px){.stages.seven{grid-template-columns:repeat(4,1fr)}}
 .hist p small{display:block;font-size:12.5px;color:var(--ink-3);overflow-wrap:anywhere}
+
+/* 對話：查詢中、引用編號、程式碼 */
+.thinking{display:flex;align-items:center;gap:10px;color:var(--ink-2);font-size:14px;white-space:normal}
+.thinking i{width:9px;height:9px;border-radius:50%;background:var(--blue);animation:breathe 1.4s ease-in-out infinite;flex:none}
+.cite-n{display:inline-grid;place-items:center;min-width:17px;height:17px;padding:0 4px;margin:0 2px;border-radius:999px;font-size:11px;font-weight:600;line-height:1;background:color-mix(in srgb,var(--blue) 16%,transparent);color:var(--blue);vertical-align:2px}
+.page-chip .cite-n{margin:0;vertical-align:0}
+.page-chip:hover{background:var(--surface)}
+.msg.ai code,.msg.ai .code{font-family:var(--font-mono);font-size:13.5px;background:color-mix(in srgb,var(--ink) 7%,transparent);border-radius:7px}
+.msg.ai code{padding:1px 6px}
+.msg.ai .code{display:block;margin:10px 0;padding:12px 14px;border-radius:14px;overflow-x:auto;white-space:pre}
+.msg.ai .h{display:block;font-size:16.5px;font-weight:600;margin:4px 0 6px}
+.msg.ai .form-error{white-space:normal}
+.msg.user{white-space:pre-wrap;overflow-wrap:anywhere}
+.send:disabled{opacity:.4;cursor:default}
+a.btn{text-decoration:none;color:inherit}

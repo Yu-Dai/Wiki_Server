@@ -400,6 +400,12 @@ export class Pipeline {
     this.kick();
   }
 
+  /** 知識庫裡的一份來源檔，對回當初取回的原始檔；不是 pipeline 寫進去的就回傳 null。 */
+  originalOf(kb: string, raw: string): { path: string; name: string } | null {
+    const item = Object.values(this.data.items).find((i) => i.stage === 'done' && i.kb === kb && i.raw === raw);
+    return item ? { path: this.deps.store.path(item.original), name: item.key.split('/').pop()! } : null;
+  }
+
   items(): Item[] {
     return Object.values(this.data.items).map((i) => ({ ...i }));
   }

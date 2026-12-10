@@ -1,10 +1,12 @@
 // HTTP 介面：/api/* 是 JSON API，其餘路徑提供前端的靜態檔。
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import { AccountError, Accounts } from './accounts.ts';
 import type { PublicUser } from './accounts.ts';
 import { Catalog, CatalogError } from './catalog.ts';
+import { ChatError, Chats } from './chats.ts';
 import { Library, LibraryError } from './library.ts';
 import { ModelError, Models } from './models.ts';
 import { Pipeline, PipelineError } from './pipeline.ts';
@@ -28,7 +30,7 @@ const MIME: Record<string, string> = {
 };
 const ACCOUNT_ERROR_STATUS: Record<string, number> = { login: HTTP_UNAUTHORIZED, pending: HTTP_FORBIDDEN, rejected: HTTP_FORBIDDEN, taken: HTTP_CONFLICT, missing: HTTP_NOT_FOUND, state: HTTP_CONFLICT };
 
-export type Services = { accounts: Accounts; catalog: Catalog; library: Library; models: Models; sources: Sources; pipeline: Pipeline; webDir: string };
+export type Services = { accounts: Accounts; catalog: Catalog; library: Library; chats: Chats; models: Models; sources: Sources; pipeline: Pipeline; webDir: string };
 type Env = { Variables: { user: PublicUser; token: string } };
 
 const errorBody = (code: string, message: string) => ({ error: { code, message } });
@@ -55,13 +57,14 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-export function createApp({ accounts, catalog, library, models, sources, pipeline, webDir }: Services) {
+export function createApp({ accounts, catalog, library, chats, models, sources, pipeline, webDir }: Services) {
   const app = new Hono<Env>();
   const webRoot = resolve(webDir);
 
   app.onError((error, c) => {
     if (error instanceof AccountError) return c.json(errorBody(error.code, error.message), (ACCOUNT_ERROR_STATUS[error.code] ?? HTTP_BAD_REQUEST) as 400);
     if (error instanceof CatalogError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
+    if (error instanceof ChatError) return c.json(errorBody(error.code, error.message), ({ missing: HTTP_NOT_FOUND, busy: HTTP_CONFLICT, field: HTTP_BAD_REQUEST }[error.code]) as 400);
     if (error instanceof LibraryError) return c.json(errorBody('library', error.message), HTTP_BAD_REQUEST);
     if (error instanceof ModelError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
     if (error instanceof PipelineError) return c.json(errorBody(error.code, error.message), (error.code === 'missing' ? HTTP_NOT_FOUND : HTTP_BAD_REQUEST) as 400);
@@ -106,6 +109,33 @@ export function createApp({ accounts, catalog, library, models, sources, pipelin
   app.put('/api/library', async (c) => {
     const body = await jsonBody(c.req.raw);
     return c.json({ items: await library.put(c.get('user').account, body.items, visibleTo(c.get('user'))) });
+  });
+
+  // ---- 對話 ----
+  /** 這個人現在會被查詢的知識庫：加入了、開著、而且還看得到的。 */
+  const enabledKbs = (user: PublicUser) => library.get(user.account, visibleTo(user))
+    .flatMap((item) => (item.type === 'kb' ? [item] : item.items))
+    .filter((entry) => entry.on)
+    .map((entry) => ({ name: entry.id, root: catalog.rootOf(entry.id) }));
+  app.get('/api/chats', (c) => c.json({ chats: chats.list(c.get('user').account) }));
+  app.post('/api/chats/ask', async (c) => {
+    const body = await jsonBody(c.req.raw);
+    return c.json({ chat: chats.ask(c.get('user').account, typeof body.chat === 'string' ? body.chat : undefined, body.question, enabledKbs(c.get('user'))) }, HTTP_CREATED);
+  });
+  app.get('/api/chats/:id', (c) => c.json({ chat: chats.get(c.get('user').account, c.req.param('id')) }));
+  app.delete('/api/chats/:id', (c) => { chats.remove(c.get('user').account, c.req.param('id')); return c.json({ ok: true }); });
+
+  // 回答引用的原始檔。路徑是 /api/files/<知識庫代號>/raw/…，看得到這個知識庫的人才能下載。
+  app.get('/api/files/:kb/*', (c) => {
+    const kb = c.req.param('kb');
+    const raw = decodeURIComponent(new URL(c.req.url).pathname).slice(`/api/files/${kb}/`.length);
+    const found = visibleTo(c.get('user')).has(kb) ? pipeline.originalOf(kb, raw) : null;
+    if (!found || !existsSync(found.path)) return c.json(errorBody('missing', '沒有這個檔案，或你沒有權限下載。'), HTTP_NOT_FOUND);
+    return c.body(Readable.toWeb(createReadStream(found.path)) as ReadableStream, 200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(statSync(found.path).size),
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(found.name)}`,
+    });
   });
 
   // ---- 管理員 ----
